@@ -30,6 +30,7 @@
           <button id="aiSeries" class="ai-inline" type="button" title="根据梗概生成系列名">✦ AI</button>
         </div>
         <datalist id="seriesList"></datalist>
+        <button id="openSeriesLibrary" class="ghost series-library-btn" type="button">系列库 · 多剧管理</button>
       </div>
 
       <div class="field-with-action">
@@ -53,6 +54,18 @@
       </div>
       <p id="durationHint" class="duration-hint" role="status" aria-live="polite" hidden></p>
 
+      <div class="row two batch-row">
+        <label>连续生成
+          <input id="batchCount" type="number" min="1" max="20" step="1" value="1" title="一次排队生成多少集">
+        </label>
+        <label class="checkbox-field">失败重试一次
+          <input id="batchRetry" type="checkbox" checked>
+        </label>
+      </div>
+      <label class="checkbox-field batch-continue">失败后继续下一集（可能跳集）
+        <input id="batchContinue" type="checkbox">
+      </label>
+
       <div class="row two actions">
         <button id="genFirst" class="primary" type="button">生成第 1 集</button>
         <button id="genNext" class="primary" type="button">生成下一集</button>
@@ -68,6 +81,13 @@
           <span id="progressStatus" class="badge" role="status" aria-live="polite">空闲</span>
         </div>
         <pre id="progressLog" class="progress-log" role="log" aria-live="polite" aria-label="生成进度">等待操作…</pre>
+        <div class="queue-wrap">
+          <div class="queue-head">
+            <span>任务队列</span>
+            <span id="queueCount" class="queue-count"></span>
+          </div>
+          <div id="jobQueue" class="job-queue"><div class="empty">暂无排队任务</div></div>
+        </div>
       </div>
 
     </section>
@@ -89,28 +109,124 @@
     <section class="panel output">
       <div class="episodes">
         <div class="episode-head">
-          <h3>已出集</h3>
+          <div class="episode-heading">
+            <h3>已出集 <span id="episodeCount" class="episode-count"></span></h3>
+            <button id="newCharacter" class="copy new-character" type="button" title="把角色写入系列档案">＋ 新建角色</button>
+          </div>
           <div class="output-actions" role="group" aria-label="产物操作">
             <button id="copyBtn" class="copy" type="button" disabled>复制</button>
             <button id="downloadBtn" class="copy" type="button" disabled>下载</button>
+            <button id="exportSeries" class="copy" type="button" disabled title="导出整部剧的全部产物">整季导出</button>
             <button id="editBtn" class="copy" type="button" disabled>编辑</button>
             <button id="saveBtn" class="copy primary" type="button" hidden>保存</button>
             <button id="cancelEditBtn" class="copy" type="button" hidden>取消编辑</button>
           </div>
         </div>
         <div id="episodeList" class="episode-list"></div>
+        <button id="archiveBtn" class="archive-card" type="button">
+          <span class="archive-card-title">系列档案</span>
+          <span class="archive-card-note">角色、资产与连续性</span>
+        </button>
       </div>
-      <div class="tabs" id="tabs" role="tablist" aria-label="产物类型">
-        <button data-tab="script" id="tab-script" class="tab active" type="button" role="tab" aria-selected="true" aria-controls="output" tabindex="0">剧本</button>
-        <button data-tab="image" id="tab-image" class="tab" type="button" role="tab" aria-selected="false" aria-controls="output" tabindex="-1">图片提示词</button>
-        <button data-tab="video" id="tab-video" class="tab" type="button" role="tab" aria-selected="false" aria-controls="output" tabindex="-1">视频提示词</button>
-        <button data-tab="archive" id="tab-archive" class="tab" type="button" role="tab" aria-selected="false" aria-controls="output" tabindex="-1">系列档案</button>
-        <button data-tab="validation" id="tab-validation" class="tab" type="button" role="tab" aria-selected="false" aria-controls="output" tabindex="-1">校验报告</button>
+      <div class="output-meta">
+        <div class="output-context">
+          <span id="outputContext">选择一集查看产物</span>
+          <span id="outputLangHint" class="output-lang-hint"></span>
+        </div>
+        <button id="outputLang" class="ai-lang" type="button" title="切换产物语言">ZH</button>
       </div>
-      <pre id="output" class="output-body placeholder" role="tabpanel" aria-labelledby="tab-script" tabindex="0">还没有内容，先在左栏生成一集。</pre>
+      <pre id="output" class="output-body placeholder" role="tabpanel" aria-labelledby="outputContext" tabindex="0">还没有内容，先在左栏生成一集。</pre>
       <textarea id="outputEditor" class="output-editor" aria-label="产物编辑器" spellcheck="false" hidden></textarea>
     </section>
   </main>
+
+  <div class="modal-backdrop" id="characterModal" hidden>
+    <div class="modal character-modal" role="dialog" aria-modal="true" aria-labelledby="characterModalTitle" tabindex="-1">
+      <div class="modal-head">
+        <h2 id="characterModalTitle">新建角色</h2>
+        <button id="characterClose" class="modal-close" type="button" aria-label="关闭角色设置">×</button>
+      </div>
+      <div class="modal-body">
+        <div id="characterList" class="character-list"></div>
+        <div class="character-import">
+          <button id="characterImportToggle" class="ghost" type="button">从其他系列导入角色</button>
+          <div id="characterImportPanel" class="character-import-panel" hidden>
+            <label>来源系列
+              <select id="characterImportSeries"></select>
+            </label>
+            <div id="characterImportList" class="character-import-list"></div>
+            <div class="model-form-actions">
+              <button id="characterImportCancel" class="ghost" type="button">取消</button>
+              <button id="characterImportSubmit" class="primary" type="button">导入选中角色</button>
+            </div>
+          </div>
+        </div>
+        <h3 id="characterFormTitle">新建角色</h3>
+        <form class="character-form" id="characterForm" autocomplete="off">
+          <label>姓名<input id="cfName" maxlength="80" placeholder="例如：刘晨"></label>
+          <label>别名（用逗号分隔）<input id="cfAliases" placeholder="例如：晨哥、外卖员"></label>
+          <label>职能<input id="cfRole" maxlength="120" placeholder="主角 / 反派 / 配角"></label>
+          <label>性别<input id="cfGender" maxlength="40" placeholder="男 / 女 / 其他"></label>
+          <label>年龄<input id="cfAge" maxlength="40" placeholder="例如：28 岁"></label>
+          <label>体型<input id="cfBuild" maxlength="120" placeholder="例如：精瘦、肩背有力"></label>
+          <label>发型<input id="cfHair" maxlength="160" placeholder="例如：短黑发，额前碎发"></label>
+          <label>默认造型<input id="cfWardrobe" maxlength="300" placeholder="例如：深色外卖制服、旧运动鞋"></label>
+          <label>音色<input id="cfVoice" maxlength="120" placeholder="例如：低沉、略沙哑"></label>
+          <label class="full">形象说明<textarea id="cfNotes" rows="3" maxlength="800" placeholder="跨集必须保持一致的外貌锚点、饰品或伤痕"></textarea></label>
+          <p id="characterError" class="form-hint" role="status" aria-live="polite"></p>
+          <div class="model-form-actions">
+            <button id="cfCancel" class="ghost" type="button">清空</button>
+            <button id="cfSubmit" class="primary" type="submit">保存角色</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="seriesModal" hidden>
+    <div class="modal series-modal" role="dialog" aria-modal="true" aria-labelledby="seriesModalTitle" tabindex="-1">
+      <div class="modal-head">
+        <h2 id="seriesModalTitle">系列库</h2>
+        <button id="seriesClose" class="modal-close" type="button" aria-label="关闭系列库">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="series-toolbar">
+          <input id="seriesSearch" type="search" placeholder="搜索系列名、梗概或风格…">
+          <button id="seriesNew" class="primary" type="button">＋ 新建系列</button>
+          <button id="seriesRefresh" class="ghost" type="button">刷新</button>
+        </div>
+        <div id="seriesCards" class="series-cards"></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="seriesSettingsModal" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="seriesSettingsTitle" tabindex="-1">
+      <div class="modal-head">
+        <h2 id="seriesSettingsTitle">系列设置</h2>
+        <button id="seriesSettingsClose" class="modal-close" type="button" aria-label="关闭系列设置">×</button>
+      </div>
+      <div class="modal-body">
+        <form class="model-form" id="seriesSettingsForm" autocomplete="off">
+          <label class="full">显示标题<input id="ssTitle" maxlength="120" placeholder="系列显示标题"></label>
+          <label class="full">故事梗概<textarea id="ssPremise" rows="4" maxlength="4000"></textarea></label>
+          <label>风格<select id="ssStyle"></select></label>
+          <label>生成模型
+            <select id="ssModelProfile">
+              <option value="">跟随全局模型</option>
+            </select>
+          </label>
+          <label>每集时长（秒）<input id="ssEpSeconds" type="number" min="12" max="60" step="6"></label>
+          <label>单镜时长（秒）<input id="ssShotSeconds" type="number" min="3" max="10" step="1"></label>
+          <p id="seriesSettingsHint" class="form-hint" role="status" aria-live="polite"></p>
+          <div class="model-form-actions">
+            <button id="seriesSettingsCancel" class="ghost" type="button">取消</button>
+            <button id="seriesSettingsSave" class="primary" type="submit">保存设置</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
 
   <div class="modal-backdrop" id="modelModal" hidden>
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modelModalTitle" tabindex="-1">
@@ -129,15 +245,11 @@
           <label>API Key（API 模型填）<input id="mfApiKey" type="password" autocomplete="new-password" placeholder="sk-..."></label>
           <label>中文较弱（需要清洗兜底）<select id="mfZhWeak"><option value="true">是</option><option value="false">否</option></select></label>
           <label>思考模式<select id="mfThink"><option value="auto">自动（跟随模型）</option><option value="off">关闭（更快，Qwen3.5 推荐）</option><option value="on">开启</option></select></label>
-          <div class="model-ids">
-            <label>剧本模型 ID<input id="mfStory" list="ollamaModelIds" placeholder="qwen3.5:4b 或 gpt-4o-mini"></label>
-            <label>图片模型 ID（可留空）<input id="mfImage" list="ollamaModelIds" placeholder="qwen3.5:4b"></label>
-            <label>视频模型 ID（可留空）<input id="mfVideo" list="ollamaModelIds" placeholder="qwen3.5:4b"></label>
-          </div>
+          <label>模型 ID<input id="mfStory" list="ollamaModelIds" placeholder="qwen3.5:4b 或 gpt-4o-mini"></label>
           <datalist id="ollamaModelIds"></datalist>
           <button id="mfFetchOllama" class="ghost" type="button">读取本地 Ollama 模型</button>
           <div id="ollamaChips" class="model-chips"></div>
-          <p class="form-hint">API Key 只保存在本机 ui\models-config.json；图片/视频模型留空时自动复用剧本模型。</p>
+          <p class="form-hint">API Key 只保存在本机 ui\models-config.json；同一个模型会用于剧本、图片和视频提示词。</p>
           <div class="model-form-actions">
             <button id="mfCancel" class="ghost" type="button" hidden>取消编辑</button>
             <button id="mfAdd" class="primary" type="submit">添加模型</button>

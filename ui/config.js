@@ -7,7 +7,9 @@ const path = require('path');
 const ROOT = path.resolve(__dirname, '..');
 const SERIES_ROOT = path.join(ROOT, '剧集');
 const PUBLIC_DIR = path.join(ROOT, 'ui', 'public');
-const PIPELINE = path.join(ROOT, 'run_pipeline.ps1');
+const PIPELINE = process.env.SHORTDRAMA_PIPELINE
+  ? path.resolve(process.env.SHORTDRAMA_PIPELINE)
+  : path.join(ROOT, 'run_pipeline.ps1');
 const PS_EXE = process.env.POWERSHELL_EXE || 'powershell.exe';
 const PORT = Number(process.env.PORT || 8787);
 
@@ -20,6 +22,9 @@ const LIMITS = {
   maxShotSeconds: 10,
   maxScenes: 6,
   maxProjectLength: 80,
+  maxBatchEpisodes: 20,
+  maxChatMessages: 200,
+  lockTtlMs: 2 * 60 * 60 * 1000,
 };
 
 function clampInt(value, min, max, fallback) {
@@ -114,23 +119,100 @@ function writeJsonAtomic(filePath, value) {
   writeTextAtomic(filePath, JSON.stringify(value, null, 2));
 }
 
+function seriesDir(name) {
+  return path.join(SERIES_ROOT, String(name || ''));
+}
+
+function archivePath(name) {
+  return path.join(seriesDir(name), '系列档案.json');
+}
+
+function readSeriesArchive(name) {
+  const value = readJsonSafe(archivePath(name));
+  return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
+}
+
+function episodeNumber(id) {
+  const match = String(id || '').match(/^EP(\d+)$/);
+  return match ? Number(match[1]) : 0;
+}
+
+function episodeId(number) {
+  return 'EP' + String(Math.max(1, Number(number) || 1)).padStart(3, '0');
+}
+
+function listEpisodeDirs(name) {
+  const dir = seriesDir(name);
+  if (!fs.existsSync(dir)) return [];
+  return fs
+    .readdirSync(dir, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && /^EP\d+$/.test(entry.name))
+    .map((entry) => entry.name)
+    .sort((left, right) => episodeNumber(left) - episodeNumber(right));
+}
+
+function seriesUpdatedMs(name) {
+  const dir = seriesDir(name);
+  let mtime = 0;
+  try {
+    mtime = fs.statSync(dir).mtimeMs;
+  } catch {
+    /* 忽略无法读取的目录 */
+  }
+  const archive = readSeriesArchive(name);
+  const updated = Date.parse(String((archive && archive.updatedAt) || ''));
+  if (Number.isFinite(updated)) mtime = Math.max(mtime, updated);
+  return mtime;
+}
+
 function listProjects() {
   if (!fs.existsSync(SERIES_ROOT)) return [];
   return fs
     .readdirSync(SERIES_ROOT, { withFileTypes: true })
     .filter((d) => d.isDirectory() && !d.name.startsWith('.'))
-    .map((d) => {
-      const dir = path.join(SERIES_ROOT, d.name);
-      let mtime = 0;
-      try {
-        mtime = fs.statSync(dir).mtimeMs;
-      } catch {
-        /* 忽略无法读取的目录 */
-      }
-      return { name: d.name, mtime };
-    })
+    .map((d) => ({ name: d.name, mtime: seriesUpdatedMs(d.name) }))
     .sort((a, b) => b.mtime - a.mtime)
     .map((item) => item.name);
+}
+
+function seriesMeta(name) {
+  const dir = seriesDir(name);
+  const archive = readSeriesArchive(name) || {};
+  const all = listEpisodeDirs(name);
+  const complete = [];
+  const incomplete = [];
+  for (const id of all) {
+    if (isEpisodeComplete(path.join(dir, id))) complete.push(id);
+    else incomplete.push(id);
+  }
+  const lastNumber = all.length ? episodeNumber(all[all.length - 1]) : 0;
+  const archiveEpisodes = Array.isArray(archive.episodes) ? archive.episodes : [];
+  const archivedLast = archiveEpisodes.reduce((max, item) => {
+    return Math.max(max, episodeNumber(item && item.id));
+  }, 0);
+  return {
+    name,
+    title: String(archive.title || name),
+    premise: String(archive.premise || ''),
+    style: String(archive.style || ''),
+    epSeconds: Number(archive.epSeconds) || 0,
+    shotSeconds: Number(archive.shotSeconds) || 0,
+    updatedAt: String(archive.updatedAt || ''),
+    modelProfile: String(archive.modelProfile || ''),
+    state: String(archive.state || ''),
+    completeCount: complete.length,
+    incompleteCount: incomplete.length,
+    episodeCount: complete.length + incomplete.length,
+    lastEpisode: complete.length ? complete[complete.length - 1] : '',
+    nextEpisode: episodeId(Math.max(lastNumber, archivedLast) + 1),
+    charactersCount: Array.isArray(archive.characters) ? archive.characters.length : 0,
+    assetsCount: Array.isArray(archive.assets) ? archive.assets.length : 0,
+    hooksCount: Array.isArray(archive.hooks) ? archive.hooks.length : 0,
+  };
+}
+
+function listSeries() {
+  return listProjects().map((name) => seriesMeta(name));
 }
 
 function isEpisodeComplete(epDir) {
@@ -176,6 +258,39 @@ function clipText(text, max) {
   return s.slice(0, head) + '\n...\n' + s.slice(-tail);
 }
 
+function lockPath(project, kind = 'workbench') {
+  return path.join(seriesDir(project), '.lock-' + String(kind || 'workbench'));
+}
+
+function readLock(project, kind = 'workbench') {
+  const file = lockPath(project, kind);
+  const value = readJsonSafe(file);
+  if (!value || typeof value !== 'object') return null;
+  const startedAt = Number(value.startedAt) || 0;
+  return { ...value, file, startedAt, fresh: startedAt > 0 && Date.now() - startedAt < LIMITS.lockTtlMs };
+}
+
+function writeLock(project, kind, data) {
+  const file = lockPath(project, kind);
+  ensureDir(path.dirname(file));
+  writeJsonAtomic(file, { ...data, startedAt: Date.now() });
+  return file;
+}
+
+function clearLock(project, kind = 'workbench', token = '') {
+  const file = lockPath(project, kind);
+  if (token) {
+    const current = readJsonSafe(file);
+    if (!current || String(current.token || '') !== String(token)) return false;
+  }
+  try {
+    fs.unlinkSync(file);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 module.exports = {
   ROOT,
   SERIES_ROOT,
@@ -196,9 +311,22 @@ module.exports = {
   backupFile,
   writeTextAtomic,
   writeJsonAtomic,
+  seriesDir,
+  archivePath,
+  readSeriesArchive,
+  episodeNumber,
+  episodeId,
+  listEpisodeDirs,
+  seriesUpdatedMs,
   listProjects,
+  listSeries,
+  seriesMeta,
   isEpisodeComplete,
   validateDurations,
   clampDialogueWords,
   clipText,
+  lockPath,
+  readLock,
+  writeLock,
+  clearLock,
 };

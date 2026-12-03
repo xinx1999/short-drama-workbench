@@ -134,9 +134,18 @@ function getRawActiveConfig() {
   return JSON.parse(JSON.stringify(activeConfig()));
 }
 
-function writeProfileSnapshot(filePath) {
+function getRawConfigById(id) {
+  const wanted = String(id || '').trim();
+  if (!wanted) return getRawActiveConfig();
+  const config = loadConfig();
+  const model = config.models.find((item) => item.id === wanted);
+  if (!model) throw new Error('模型配置不存在：' + wanted);
+  return JSON.parse(JSON.stringify(model));
+}
+
+function writeProfileSnapshot(filePath, profileId = '') {
   ensureDir(path.dirname(filePath));
-  writeJsonAtomic(filePath, getRawActiveConfig());
+  writeJsonAtomic(filePath, getRawConfigById(profileId));
   return filePath;
 }
 
@@ -267,7 +276,7 @@ async function chat(role, prompt, numPredict, profileConfig, timeoutMs = 300000)
         const data = await res.json();
         const message = (data && data.message) || {};
         const text = stripThinking(message.content);
-        const thinking = stripThinking(message.thinking);
+        const thinking = stripThinking(message.thinking || '');
         if (text) {
           if (data.done_reason === 'length' && text.length < 120 && attempt < 3) {
             budget = Math.min(Math.max(budget * 2, 800), 8192);
@@ -276,7 +285,7 @@ async function chat(role, prompt, numPredict, profileConfig, timeoutMs = 300000)
           if (budget > wanted) thinkingBudgets.set(model, budget);
           return text;
         }
-        if (thinking && attempt < 3) {
+        if ((thinking || message.content) && attempt < 3) {
           budget = Math.min(Math.max(budget * 3, 1200), 8192);
           continue;
         }
@@ -507,6 +516,7 @@ module.exports = {
   resolveSeriesName,
   getConfig,
   getRawActiveConfig,
+  getRawConfigById,
   writeProfileSnapshot,
   setActive,
   addModel,

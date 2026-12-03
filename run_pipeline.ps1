@@ -18,7 +18,11 @@ param(
 
     [string]$PlanFile = '',
 
-    [string]$ModelConfigFile = ''
+    [string]$ModelConfigFile = '',
+
+    [string]$ModelProfile = '',
+
+    [switch]$FromWorkbench
 )
 
 $ErrorActionPreference = 'Stop'
@@ -43,6 +47,9 @@ else {
 $script:Archive = $null
 $script:SeriesName = ''
 $script:ModelConfigFile = ''
+$script:ModelProfileValue = ''
+$script:ModelModels = [ordered]@{ story = ''; image = ''; video = '' }
+$script:PipelineLockPath = ''
 
 [Console]::OutputEncoding = $script:Utf8NoBom
 $OutputEncoding = $script:Utf8NoBom
@@ -2175,10 +2182,14 @@ $correction
     $manifest = [ordered]@{
         id = $EpisodeId
         title = $plan.title
+        epSeconds = $EpSecondsValue
         duration = $SceneCountValue * $ShotSecondsValue
         scenes = $SceneCountValue
         shotSeconds = $ShotSecondsValue
+        style = $script:StyleValue
         generatedAt = (Get-Date).ToString('o')
+        modelProfile = $script:ModelProfileValue
+        models = $script:ModelModels
         modelConfig = if ($script:ModelConfigFile) { [System.IO.Path]::GetFileName($script:ModelConfigFile) } else { '' }
         validation = 'passed'
     }
@@ -2247,11 +2258,74 @@ try {
         throw '无法从 SeriesDir 读取系列名'
     }
 
+    $staleLockMs = 2 * 60 * 60 * 1000
+    $workbenchLockPath = Join-Path $script:SeriesDir '.lock-workbench'
+    $pipelineLockPath = Join-Path $script:SeriesDir '.lock-pipeline'
+    if (-not $FromWorkbench -and (Test-Path -LiteralPath $workbenchLockPath)) {
+        $fresh = $true
+        try {
+            $lock = ConvertFrom-Json (Get-Text $workbenchLockPath)
+            $started = [int64]$lock.startedAt
+            if ($started -gt 0 -and ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - $started) -gt $staleLockMs) {
+                $fresh = $false
+            }
+        }
+        catch {
+            $fresh = $false
+        }
+        if ($fresh) {
+            throw '工作台正在生成这个系列（.lock-workbench），请等它完成，或关闭工作台后重试'
+        }
+        Remove-Item -LiteralPath $workbenchLockPath -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path -LiteralPath $pipelineLockPath) {
+        $fresh = $true
+        try {
+            $lock = ConvertFrom-Json (Get-Text $pipelineLockPath)
+            $started = [int64]$lock.startedAt
+            if ($started -gt 0 -and ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - $started) -gt $staleLockMs) {
+                $fresh = $false
+            }
+        }
+        catch {
+            $fresh = $false
+        }
+        if ($fresh) {
+            throw '这个系列已有生成任务（.lock-pipeline），请稍后再试'
+        }
+        Remove-Item -LiteralPath $pipelineLockPath -Force -ErrorAction SilentlyContinue
+    }
+    $script:PipelineLockPath = $pipelineLockPath
+    $lockBody = [ordered]@{
+        pid = $PID
+        startedAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        mode = if ($FromWorkbench) { 'workbench' } else { 'cli' }
+        series = $script:SeriesName
+    } | ConvertTo-Json -Compress
+    Write-Utf8 $pipelineLockPath ($lockBody + "`n")
+
     if ($ModelConfigFile) {
         $script:ModelConfigFile = [System.IO.Path]::GetFullPath($ModelConfigFile)
         if (-not (Test-Path -LiteralPath $script:ModelConfigFile)) {
             throw '模型快照不存在：' + $script:ModelConfigFile
         }
+        try {
+            $snapshot = ConvertFrom-Json (Get-Text $script:ModelConfigFile)
+            $script:ModelProfileValue = if ($ModelProfile) { $ModelProfile } elseif ($snapshot.id) { [string]$snapshot.id } else { [string]$snapshot.name }
+            if ($snapshot.models) {
+                $script:ModelModels.story = [string]$snapshot.models.story
+                $script:ModelModels.image = [string]$snapshot.models.image
+                $script:ModelModels.video = [string]$snapshot.models.video
+            }
+        }
+        catch {
+            if (-not $ModelProfile) {
+                throw '模型快照 JSON 解析失败：' + $_.Exception.Message
+            }
+        }
+    }
+    elseif ($ModelProfile) {
+        $script:ModelProfileValue = $ModelProfile
     }
     if ($PlanFile) {
         $script:PlanFileValue = [System.IO.Path]::GetFullPath($PlanFile)
@@ -2391,5 +2465,8 @@ catch {
     exit 1
 }
 finally {
+    if ($script:PipelineLockPath -and (Test-Path -LiteralPath $script:PipelineLockPath)) {
+        Remove-Item -LiteralPath $script:PipelineLockPath -Force -ErrorAction SilentlyContinue
+    }
     Remove-Item -LiteralPath $script:TempRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
