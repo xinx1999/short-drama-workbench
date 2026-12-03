@@ -1,0 +1,25 @@
+# 本机模型配置：里面有 API Key，不进版本库（缺失时程序回落到内置默认配置）
+ui/models-config.json
+
+# 生成出来的作品数据
+剧集/*
+!剧集/.gitkeep
+
+# 运行期临时文件与备份
+*.tmp-*
+*.bak-*
+.staging/
+.backup/
+.agent/
+
+# Node
+node_modules/
+npm-debug.log*
+
+# 系统与编辑器
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
+*.log

@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>本地短剧工作台</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230b0d13'/%3E%3Cpath d='M16 46V18h12l6 9 6-9h12v28h-8V29l-8 11-8-11v17z' fill='%239b8cff'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <h1>本地短剧工作台</h1>
+    <span class="topbar-note">故事 → 剧本 → 提示词</span>
+    <button class="topbar-badge" id="topbarModel" type="button" title="模型设置" aria-haspopup="dialog" aria-controls="modelModal" aria-expanded="false">本地模型 ▾</button>
+  </header>
+
+  <main class="layout">
+    <!-- 左栏：控制台 -->
+    <section class="panel console">
+      <h2>控制台</h2>
+
+      <label>风格类型
+        <select id="styleSelect"></select>
+      </label>
+
+      <div class="field-with-action">
+        <label for="projectInput">系列</label>
+        <div class="input-wrap input-single">
+          <input id="projectInput" list="seriesList" placeholder="选择或输入系列名" title="选择已有系列，或输入新系列名">
+          <button id="aiSeries" class="ai-inline" type="button" title="根据梗概生成系列名">✦ AI</button>
+        </div>
+        <datalist id="seriesList"></datalist>
+      </div>
+
+      <div class="field-with-action">
+        <label for="premise">故事梗概</label>
+        <div class="input-wrap">
+          <textarea id="premise" rows="4" placeholder="一句话或一段话，例如：雨夜，外卖员在最后一单里发现收件人已经死了三天……"></textarea>
+          <span class="ai-tools">
+            <button id="premiseLang" class="ai-lang" type="button" title="切换 AI 输出语言：中文 / 英文">ZH</button>
+            <button id="aiPremise" class="ai-inline" type="button">✦ AI</button>
+          </span>
+        </div>
+      </div>
+
+      <div class="row two">
+        <label>每集时长（秒）
+          <input id="epSeconds" type="number" min="12" max="60" step="6" value="36" aria-describedby="durationHint">
+        </label>
+        <label>单镜时长（秒）
+          <input id="shotSeconds" type="number" min="3" max="10" step="1" value="6" aria-describedby="durationHint">
+        </label>
+      </div>
+      <p id="durationHint" class="duration-hint" role="status" aria-live="polite" hidden></p>
+
+      <div class="row two actions">
+        <button id="genFirst" class="primary" type="button">生成第 1 集</button>
+        <button id="genNext" class="primary" type="button">生成下一集</button>
+      </div>
+      <div class="row two actions">
+        <button id="rerunEp" class="ghost" type="button" disabled>重跑本集</button>
+        <button id="cancelRun" class="ghost danger" type="button" disabled>取消生成</button>
+      </div>
+
+      <div class="progress-wrap">
+        <div class="progress-head">
+          <span>进度</span>
+          <span id="progressStatus" class="badge" role="status" aria-live="polite">空闲</span>
+        </div>
+        <pre id="progressLog" class="progress-log" role="log" aria-live="polite" aria-label="生成进度">等待操作…</pre>
+      </div>
+
+    </section>
+
+    <!-- 中栏：聊剧情 -->
+    <section class="panel chat">
+      <h2>聊剧情</h2>
+      <p class="hint">聊清楚人物、冲突和下集钩子，左栏就能生成剧本与提示词。</p>
+      <div id="chatMessages" class="chat-messages" role="log" aria-live="polite" aria-label="剧情聊天记录"></div>
+      <div class="chat-input">
+        <div class="chat-composer">
+          <textarea id="chatText" rows="2" placeholder="聊剧情：人物、冲突、下一集的悬念……"></textarea>
+          <button id="chatSend" class="chat-send" type="button">发送</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 右栏：产物 -->
+    <section class="panel output">
+      <div class="episodes">
+        <div class="episode-head">
+          <h3>已出集</h3>
+          <div class="output-actions" role="group" aria-label="产物操作">
+            <button id="copyBtn" class="copy" type="button" disabled>复制</button>
+            <button id="downloadBtn" class="copy" type="button" disabled>下载</button>
+            <button id="editBtn" class="copy" type="button" disabled>编辑</button>
+            <button id="saveBtn" class="copy primary" type="button" hidden>保存</button>
+            <button id="cancelEditBtn" class="copy" type="button" hidden>取消编辑</button>
+          </div>
+        </div>
+        <div id="episodeList" class="episode-list"></div>
+      </div>
+      <div class="tabs" id="tabs" role="tablist" aria-label="产物类型">
+        <button data-tab="script" id="tab-script" class="tab active" type="button" role="tab" aria-selected="true" aria-controls="output" tabindex="0">剧本</button>
+        <button data-tab="image" id="tab-image" class="tab" type="button" role="tab" aria-selected="false" aria-controls="output" tabindex="-1">图片提示词</button>
+        <button data-tab="video" id="tab-video" class="tab" type="button" role="tab" aria-selected="false" aria-controls="output" tabindex="-1">视频提示词</button>
+        <button data-tab="archive" id="tab-archive" class="tab" type="button" role="tab" aria-selected="false" aria-controls="output" tabindex="-1">系列档案</button>
+        <button data-tab="validation" id="tab-validation" class="tab" type="button" role="tab" aria-selected="false" aria-controls="output" tabindex="-1">校验报告</button>
+      </div>
+      <pre id="output" class="output-body placeholder" role="tabpanel" aria-labelledby="tab-script" tabindex="0">还没有内容，先在左栏生成一集。</pre>
+      <textarea id="outputEditor" class="output-editor" aria-label="产物编辑器" spellcheck="false" hidden></textarea>
+    </section>
+  </main>
+
+  <div class="modal-backdrop" id="modelModal" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modelModalTitle" tabindex="-1">
+      <div class="modal-head">
+        <h2 id="modelModalTitle">模型设置</h2>
+        <button id="modelClose" class="modal-close" type="button" aria-label="关闭模型设置">×</button>
+      </div>
+      <div class="modal-body">
+        <div id="modelList" class="model-list"></div>
+        <div id="modelTest" class="model-test"></div>
+        <h3 id="modelFormTitle">添加模型</h3>
+        <form class="model-form" id="modelForm" autocomplete="off">
+          <label>名称<input id="mfName" placeholder="例如：DeepSeek API"></label>
+          <label>类型<select id="mfType"><option value="ollama">本地 Ollama</option><option value="openai-compatible">OpenAI 兼容 API</option></select></label>
+          <label class="full">地址<input id="mfBaseUrl" placeholder="http://127.0.0.1:11434 或 https://api.openai.com/v1"></label>
+          <label>API Key（API 模型填）<input id="mfApiKey" type="password" autocomplete="new-password" placeholder="sk-..."></label>
+          <label>中文较弱（需要清洗兜底）<select id="mfZhWeak"><option value="true">是</option><option value="false">否</option></select></label>
+          <label>思考模式<select id="mfThink"><option value="auto">自动（跟随模型）</option><option value="off">关闭（更快，Qwen3.5 推荐）</option><option value="on">开启</option></select></label>
+          <div class="model-ids">
+            <label>剧本模型 ID<input id="mfStory" list="ollamaModelIds" placeholder="qwen3.5:4b 或 gpt-4o-mini"></label>
+            <label>图片模型 ID（可留空）<input id="mfImage" list="ollamaModelIds" placeholder="qwen3.5:4b"></label>
+            <label>视频模型 ID（可留空）<input id="mfVideo" list="ollamaModelIds" placeholder="qwen3.5:4b"></label>
+          </div>
+          <datalist id="ollamaModelIds"></datalist>
+          <button id="mfFetchOllama" class="ghost" type="button">读取本地 Ollama 模型</button>
+          <div id="ollamaChips" class="model-chips"></div>
+          <p class="form-hint">API Key 只保存在本机 ui\models-config.json；图片/视频模型留空时自动复用剧本模型。</p>
+          <div class="model-form-actions">
+            <button id="mfCancel" class="ghost" type="button" hidden>取消编辑</button>
+            <button id="mfAdd" class="primary" type="submit">添加模型</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+  <script src="app.js"></script>
+</body>
+</html>
