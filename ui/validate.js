@@ -3,7 +3,8 @@
 const fs = require('fs');
 const path = require('path');
 
-const USAGE = '用法: node ui\\validate.js <seriesDir> <epDir> <epSeconds> <shotSeconds> <sceneCount>';
+const USAGE =
+  '用法: node ui\\validate.js <seriesDir> <epDir> <epSeconds> <shotSeconds> <sceneCount> [archiveFile]';
 const REQUIRED_FILES = ['剧本.md', '图片提示词.md', '视频提示词.md'];
 const SCENE_HEADING_RE = /^[ \t]{0,3}(#{1,6})[ \t]+(EP\d{2,4}-SC\d{2,4})(?=[ \t·:：|—–\-]|$)(.*)$/i;
 const ASSET_TOKEN_RE = /\bIMG-[A-Za-z0-9_-]*/gi;
@@ -31,11 +32,40 @@ const GENERIC_PLACEHOLDER_RE =
   /\b(?:PLACEHOLDER|SHORTNAME|UPPERCASE_ID|CONCRETE_NAME|YOUR_NAME|YOUR_ID|TODO|TBD|LOREM\s+IPSUM)\b/gi;
 const BARE_ANGLE_RE = /<[^<>\r\n]*>/g;
 const D_TAG_RE = /<\s*d\s*>[\s\S]*?<\s*\/\s*d\s*>/gi;
+const ALLOWED_ANGLE_TAG_RE =
+  /^<\s*(?:\/?\s*d|Picture\s+\d+|Video\s+\d+|Audio\s+\d+|Subject\s+\d+|scenetrans|cutoff)\s*>$/i;
+const LANGUAGE_TAGS = new Set([
+  'English',
+  'Chinese',
+  'Mandarin',
+  'Cantonese',
+  'Japanese',
+  'Korean',
+  'Spanish',
+  'French',
+  'German',
+  'Italian',
+  'Portuguese',
+  'Russian',
+  'Arabic',
+  'Hindi',
+  'Thai',
+  'Vietnamese',
+  'Indonesian',
+  'Turkish',
+  'Dutch',
+  'Polish',
+  'Swedish',
+  'Filipino',
+  'Malay',
+]);
 const FIELD_RE = {
   integrated:
     /^\s*(?:[-*+]\s*)?(?:\*\*|__)?\s*integrated[\s_-]*multimodal[\s_-]*description\s*(?:\*\*|__)?\s*[:：]\s*(.*)$/i,
   soundscape:
     /^\s*(?:[-*+]\s*)?(?:\*\*|__)?\s*overall[\s_-]*soundscape\s*(?:\*\*|__)?\s*[:：]\s*(.*)$/i,
+  music:
+    /^\s*(?:[-*+]\s*)?(?:\*\*|__)?\s*non[\s_-]*diegetic[\s_-]*music\s*(?:\*\*|__)?\s*[:：]\s*(.*)$/i,
 };
 const SHOT_ID_FIELD_RE =
   /^\s*(?:[-*+]\s*)?(?:\*\*)?\s*shot[\s_-]*id\s*(?:\*\*)?\s*[:：]\s*(.+?)\s*$/i;
@@ -176,6 +206,18 @@ function checkHeadingPlaceholders(rest, sceneId, line, errors) {
       addError(errors, 'placeholders', '剧本.md', line, '场 ' + sceneId + ' 标题在非前缀位置含占位段：' + plain);
     }
   }
+  if (segments.length >= 2) {
+    const locationSegment = segments[segments.length - 2].replace(/[*_`]/g, '').trim();
+    if (/^(?:NIGHT|DAY|DUSK|DAWN|MORNING|EVENING|AFTERNOON|SUNSET|SUNRISE)$/i.test(locationSegment)) {
+      addError(
+        errors,
+        'placeholders',
+        '剧本.md',
+        line,
+        '场 ' + sceneId + ' 的地点段是时段词 "' + locationSegment + '"，不是具体地点。'
+      );
+    }
+  }
 }
 
 function isDialogueSpeaker(raw) {
@@ -277,6 +319,47 @@ function parseScenes(script, sceneCount, errors, warnings) {
     if (!scene.bodyText.replace(/\s+/g, '')) {
       addError(errors, 'script', '剧本.md', scene.line, '场 ' + scene.id + ' 内容为空。');
     }
+    const nonEmptyBody = bodyLines.filter((item) => item.text.trim());
+    scene.bodyLineCount = nonEmptyBody.length;
+    if (scene.bodyLineCount < 3 || scene.bodyLineCount > 6) {
+      addError(
+        errors,
+        'script',
+        '剧本.md',
+        scene.line,
+        '场 ' + scene.id + ' 正文行数必须在 3-6 行之间，实际为 ' + scene.bodyLineCount + ' 行。'
+      );
+    }
+    for (const item of nonEmptyBody) {
+      const text = item.text.trim();
+      if (/^\[?\s*The scene holds on the moment as the situation changes\.?\s*\]?$/i.test(text)) {
+        addError(
+          errors,
+          'script',
+          '剧本.md',
+          item.line,
+          '场 ' + scene.id + ' 含通用填充句；必须写具体动作或台词。'
+        );
+      }
+      if (/^\[\s*(?:\*\*|__)?\s*[A-Z][A-Z0-9 _-]{1,30}\s*(?:\([^)]*\))?\s*(?:\*\*|__)?\s*[:：]\s*.+\]$/.test(text)) {
+        addError(
+          errors,
+          'script',
+          '剧本.md',
+          item.line,
+          '对白被包在方括号动作行里；必须单独写成 `SPEAKER: line`，否则对白预算会漏算。'
+        );
+      }
+      if (/\(\s*(?:no\s*hint|none|n\/a)\s*\)/i.test(text)) {
+        addError(
+          errors,
+          'script',
+          '剧本.md',
+          item.line,
+          '剧本残留模型占位提示 "(no hint)"；请删除提示词，只保留 `SPEAKER: line`。'
+        );
+      }
+    }
     checkHeadingPlaceholders(scene.rest, scene.id, scene.line, errors);
   }
 
@@ -341,7 +424,32 @@ function collectDialogue(scenes, shotSeconds, sceneCount, errors) {
     let dialogueLines = 0;
     for (const bodyLine of scene.body) {
       const dialogue = parseDialogueLine(bodyLine.text);
-      if (!dialogue) continue;
+      if (!dialogue) {
+        if (/(?:dialogue|word|line)\s*count\s*[:：]?/i.test(bodyLine.text)) {
+          addError(
+            errors,
+            'script',
+            '剧本.md',
+            bodyLine.line,
+            '剧本里泄漏了模型元注释（对白/词数统计），必须删除。'
+          );
+        }
+        if (
+          /["“][^"”]+["”]/.test(bodyLine.text) &&
+          /\b(?:says|said|warns|warned|whispers|whispered|shouts|shouted|asks|asked|replies|replied|mutters|muttered|yells|yelled|adds|added)\b/i.test(
+            bodyLine.text
+          )
+        ) {
+          addError(
+            errors,
+            'script',
+            '剧本.md',
+            bodyLine.line,
+            '对白被写进了动作行；必须单独写成 `SPEAKER: line`，否则对白预算和视频台词都会漏掉。'
+          );
+        }
+        continue;
+      }
       const lineWords = countWords(dialogue.value);
       if (!lineWords) continue;
       dialogueLines += 1;
@@ -407,7 +515,7 @@ function isAssetDefinitionLine(line, rawId, headingMatch, inAssetSection) {
     if (!tail) return true;
     if (/^[:：|=\-–—·（(]/.test(tail)) return true;
   }
-  return inAssetSection;
+  return false;
 }
 
 function scanAssets(files, errors, warnings) {
@@ -527,13 +635,14 @@ function scanBarePlaceholders(file, errors, warnings) {
     BARE_ANGLE_RE.lastIndex = 0;
     let match;
     while ((match = BARE_ANGLE_RE.exec(lines[index]))) {
-      const token = match[0].slice(0, 80);
+      const token = match[0];
+      if (ALLOWED_ANGLE_TAG_RE.test(token)) continue;
       addError(
         errors,
         'placeholders',
         file.name,
         index + 1,
-        '发现裸占位符 ' + token + '；仅允许成对的 <d>...</d>。'
+        '发现裸占位符 ' + token.slice(0, 80) + '；仅允许成对的 <d>...</d> 与 H3 参考标签 <Picture N>/<Video N>/<Audio N>。'
       );
     }
   }
@@ -615,7 +724,7 @@ function normalizeShotId(raw) {
 }
 
 function matchFieldLine(line) {
-  for (const key of ['integrated', 'soundscape']) {
+  for (const key of ['integrated', 'soundscape', 'music']) {
     const match = String(line || '').match(FIELD_RE[key]);
     if (match) return { key, value: match[1] };
   }
@@ -627,10 +736,12 @@ function isEffectivelyEmpty(value) {
 }
 
 function parseBlockFields(blockLines, blockStartLine, errors, warnings, blockLabel) {
-  const fields = { integrated: [], soundscape: [] };
+  const fields = { integrated: [], soundscape: [], music: [] };
+  const firstLines = {};
   for (let index = 0; index < blockLines.length; index += 1) {
     const field = matchFieldLine(blockLines[index]);
     if (!field) continue;
+    if (!firstLines[field.key]) firstLines[field.key] = blockStartLine + index;
     const parts = [field.value];
     let cursor = index + 1;
     while (cursor < blockLines.length) {
@@ -646,8 +757,13 @@ function parseBlockFields(blockLines, blockStartLine, errors, warnings, blockLab
     });
   }
 
-  for (const key of ['integrated', 'soundscape']) {
-    const label = key === 'integrated' ? 'integrated_multimodal_description:' : 'overall_soundscape:';
+  for (const key of ['integrated', 'soundscape', 'music']) {
+    const label =
+      key === 'integrated'
+        ? 'integrated_multimodal_description:'
+        : key === 'soundscape'
+          ? 'overall_soundscape:'
+          : 'non_diegetic_music:';
     if (!fields[key].length) {
       addError(errors, 'video', '视频提示词.md', blockStartLine, blockLabel + ' 缺少 ' + label + ' 字段。');
     } else if (fields[key].length > 1) {
@@ -657,6 +773,18 @@ function parseBlockFields(blockLines, blockStartLine, errors, warnings, blockLab
       if (isEffectivelyEmpty(field.value)) {
         addError(errors, 'video', '视频提示词.md', field.line, blockLabel + ' 的 ' + label + ' 内容为空。');
       }
+    }
+  }
+  if (firstLines.integrated && firstLines.soundscape && firstLines.music) {
+    if (!(firstLines.integrated < firstLines.soundscape && firstLines.soundscape < firstLines.music)) {
+      addError(
+        errors,
+        'video',
+        '视频提示词.md',
+        blockStartLine,
+        blockLabel +
+          ' 的字段顺序必须是 integrated_multimodal_description → overall_soundscape → non_diegetic_music。'
+      );
     }
   }
   return fields;
@@ -672,6 +800,343 @@ function extractShotLabels(value) {
   return labels;
 }
 
+function normalizeDialogueText(value) {
+  return String(value || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\u3400-\u9fff]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function collectSpeakerAssignments(text, characters) {
+  const namesById = new Map();
+  const idsByName = new Map();
+  const knownNames = [];
+  for (const character of characters || []) {
+    const names = [character.name].concat(Array.isArray(character.aliases) ? character.aliases : []);
+    for (const name of names) {
+      const value = String(name || '').trim();
+      if (!value) continue;
+      knownNames.push({ key: personKey(value), name: value });
+    }
+  }
+  const source = String(text || '');
+  const idRe = /\(S(\d+)\)/g;
+  let idMatch;
+  while ((idMatch = idRe.exec(source))) {
+    const id = Number(idMatch[1]);
+    const windowStart = Math.max(0, idMatch.index - 160);
+    const windowEnd = Math.min(source.length, idMatch.index + idMatch[0].length + 160);
+    const window = source.slice(windowStart, windowEnd);
+    let bestKey = '';
+    let bestDistance = Infinity;
+    for (const item of knownNames) {
+      const escaped = item.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const nameRe = new RegExp('(^|[^A-Za-z0-9])' + escaped + '(?=$|[^A-Za-z0-9])', 'gi');
+      let nameMatch;
+      while ((nameMatch = nameRe.exec(window))) {
+        const absolute = windowStart + nameMatch.index;
+        const distance = Math.abs(absolute - idMatch.index);
+        if (distance < bestDistance) {
+          bestDistance = distance;
+          bestKey = item.key;
+        }
+      }
+    }
+    if (bestKey && bestDistance <= 120) {
+      if (!namesById.has(id)) namesById.set(id, new Set());
+      namesById.get(id).add(bestKey);
+      if (!idsByName.has(bestKey)) idsByName.set(bestKey, new Set());
+      idsByName.get(bestKey).add(id);
+    }
+  }
+  return { namesById, idsByName };
+}
+
+function canonicalCharacterKey(raw, characters) {
+  const character = resolveCharacter(characters, raw);
+  return character ? personKey(character.name) : personKey(raw);
+}
+
+function validateDialogueTags(
+  integrated,
+  blockLabel,
+  blockStartLine,
+  errors,
+  warnings,
+  characters,
+  expectedDialogue = []
+) {
+  const tags = [];
+  const re = /<\s*d\s*>([\s\S]*?)<\s*\/\s*d\s*>/gi;
+  let match;
+  while ((match = re.exec(String(integrated || '')))) {
+    tags.push({
+      content: match[1].trim(),
+      index: match.index,
+      end: match.index + match[0].length,
+    });
+  }
+
+  const malformedIdRe = /\(S\d+[A-Za-z][^)\s]*/g;
+  let malformedMatch;
+  while ((malformedMatch = malformedIdRe.exec(String(integrated || '')))) {
+    addError(
+      errors,
+      'video',
+      '视频提示词.md',
+      blockStartLine,
+      blockLabel + ' 含自造说话人 ID "' + malformedMatch[0] + '"；只能是 (S1)、(S2) 这种形式。'
+    );
+  }
+
+  const descriptorIdRe = /\(S\d+\s+[A-Za-z][^)]*\)/g;
+  let descriptorMatch;
+  while ((descriptorMatch = descriptorIdRe.exec(String(integrated || '')))) {
+    addError(
+      errors,
+      'video',
+      '视频提示词.md',
+      blockStartLine,
+      blockLabel + ' 的说话人 ID 后不能跟年龄/性别描述："' + descriptorMatch[0] + '"；请改成 (S1) 并把描述移到 ID 外。'
+    );
+  }
+
+  if (!tags.length) {
+    if (expectedDialogue.length) {
+      addError(
+        errors,
+        'video',
+        '视频提示词.md',
+        blockStartLine,
+        blockLabel + ' 对应的剧本有 ' + expectedDialogue.length + ' 句台词，但视频描述没有 <d> 台词块。'
+      );
+    }
+    return;
+  }
+
+  const knownNames = [];
+  for (const character of characters || []) {
+    const names = [character.name].concat(Array.isArray(character.aliases) ? character.aliases : []);
+    for (const name of names) {
+      const value = String(name || '').trim();
+      if (value) knownNames.push({ key: personKey(value), name: value });
+    }
+  }
+  const assignments = collectSpeakerAssignments(String(integrated || ''), characters);
+  const expectedByKey = expectedDialogue.map((line, index) => ({
+    index,
+    speakerKey: canonicalCharacterKey(line.speaker, characters),
+    valueKey: normalizeDialogueText(line.value),
+  }));
+  const matchedExpected = new Set();
+
+  const seen = new Map();
+  let previousTagEnd = 0;
+  for (const tag of tags) {
+    const content = tag.content;
+    const language = content.match(/^\[([A-Za-z][A-Za-z -]{0,30})\]\s*(.*)$/);
+    if (!language) {
+      addError(
+        errors,
+        'video',
+        '视频提示词.md',
+        blockStartLine,
+        blockLabel + ' 的 <d> 台词必须以语言标签开头，例如 <d>[English] line</d>。'
+      );
+      previousTagEnd = tag.end;
+      continue;
+    }
+    const tagName = language[1].trim();
+    const line = language[2].trim();
+    if (!LANGUAGE_TAGS.has(tagName)) {
+      addError(
+        errors,
+        'video',
+        '视频提示词.md',
+        blockStartLine,
+        blockLabel + ' 的 <d> 语言标签不合法：[' + tagName + ']；说话人名不能写在 <d> 内。'
+      );
+    }
+    if (!line) {
+      addError(errors, 'video', '视频提示词.md', blockStartLine, blockLabel + ' 的 <d> 台词为空。');
+      previousTagEnd = tag.end;
+      continue;
+    }
+    if (/^[A-Za-z][A-Za-z0-9 .'’_-]{1,30}\s*:/.test(line) || /^\[[^\]]+\]/.test(line)) {
+      addError(
+        errors,
+        'video',
+        '视频提示词.md',
+        blockStartLine,
+        blockLabel + ' 的 <d> 内不得包含说话人名或第二层方括号；说话人身份应写在 <d> 外并使用 (S1)。'
+      );
+    }
+    const localPrefix = String(integrated || '').slice(previousTagEnd, tag.index);
+    const idMatches = Array.from(localPrefix.matchAll(/\(S(\d+)\)/g));
+    const tagId = idMatches.length ? Number(idMatches[idMatches.length - 1][1]) : null;
+    if (tagId === null) {
+      addError(
+        errors,
+        'video',
+        '视频提示词.md',
+        blockStartLine,
+        blockLabel + ' 的每条 <d> 前都必须有稳定的说话人 ID，例如 `(S1) NAME says: <d>...`。'
+      );
+    }
+    let nearestName = null;
+    for (const item of knownNames) {
+      const escaped = item.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const nameRe = new RegExp('(^|[^A-Za-z0-9])' + escaped + '(?=$|[^A-Za-z0-9])', 'gi');
+      let nameMatch;
+      while ((nameMatch = nameRe.exec(localPrefix))) {
+        const distance = localPrefix.length - (nameMatch.index + nameMatch[0].length);
+        if (!nearestName || distance < nearestName.distance) {
+          nearestName = { key: item.key, name: item.name, distance };
+        }
+      }
+    }
+    let speakerKey = nearestName ? nearestName.key : '';
+    if (!speakerKey && tagId !== null) {
+      const names = assignments.namesById.get(tagId);
+      if (names && names.size === 1) speakerKey = Array.from(names)[0];
+    }
+    if (!speakerKey) {
+      addError(
+        errors,
+        'video',
+        '视频提示词.md',
+        blockStartLine,
+        blockLabel + ' 的 <d> 无法对应到 characters[] 中的说话人；请使用正式姓名并在 <d> 前写 `(S1) NAME says:`。'
+      );
+    }
+    if (nearestName && tagId !== null) {
+      const assigned = assignments.namesById.get(tagId);
+      if (assigned && assigned.size > 0 && !assigned.has(nearestName.key)) {
+        addError(
+          errors,
+          'video',
+          '视频提示词.md',
+          blockStartLine,
+          blockLabel + ' 的说话人 ID (S' + tagId + ') 与旁边的角色 "' + nearestName.name + '" 不一致。'
+        );
+      }
+    }
+    const key = normalizeDialogueText(line);
+    if (key) {
+      if (seen.has(key)) {
+        addError(
+          errors,
+          'video',
+          '视频提示词.md',
+          blockStartLine,
+          blockLabel + ' 的同一句台词在 <d> 中重复出现：' + line.slice(0, 60)
+        );
+      } else {
+        seen.set(key, true);
+      }
+      const outside = String(integrated || '')
+        .replace(D_TAG_RE, ' ')
+        .toLowerCase()
+        .replace(/[^a-z0-9\u3400-\u9fff]+/g, ' ');
+      if (outside.includes(key)) {
+        addError(
+          errors,
+          'video',
+          '视频提示词.md',
+          blockStartLine,
+          blockLabel + ' 的台词在 <d> 外被重复叙述，H3 会读两遍：' + line.slice(0, 60)
+        );
+      }
+      if (expectedDialogue.length) {
+        const expected = expectedByKey.find(
+          (item) =>
+            !matchedExpected.has(item.index) &&
+            item.valueKey &&
+            (item.valueKey === key || item.valueKey.includes(key) || key.includes(item.valueKey))
+        );
+        if (!expected) {
+          addError(
+            errors,
+            'video',
+            '视频提示词.md',
+            blockStartLine,
+            blockLabel + ' 含剧本外台词：' + line.slice(0, 60) + '；视频只能使用本场剧本里的逐字台词。'
+          );
+        } else {
+          matchedExpected.add(expected.index);
+          if (speakerKey && expected.speakerKey && speakerKey !== expected.speakerKey) {
+            addError(
+              errors,
+              'video',
+              '视频提示词.md',
+              blockStartLine,
+              blockLabel + ' 的台词说话人与剧本不一致：剧本是 "' +
+                expectedDialogue[expected.index].speaker +
+                '"，视频写成了 "' +
+                (nearestName ? nearestName.name : speakerKey) +
+                '"。'
+            );
+          }
+        }
+      }
+    }
+    previousTagEnd = tag.end;
+  }
+  for (const expected of expectedByKey) {
+    if (!matchedExpected.has(expected.index)) {
+      addError(
+        errors,
+        'video',
+        '视频提示词.md',
+        blockStartLine,
+        blockLabel + ' 未把剧本台词放进 <d>：' + expectedDialogue[expected.index].value.slice(0, 60)
+      );
+    }
+  }
+
+  const speakerIds = [];
+  const text = String(integrated || '');
+  const idRe = /\(S(\d+)\)/g;
+  let idMatch;
+  while ((idMatch = idRe.exec(text))) {
+    speakerIds.push(Number(idMatch[1]));
+  }
+  const { namesById, idsByName } = collectSpeakerAssignments(text, characters);
+  if (!speakerIds.length) {
+    addError(
+      errors,
+      'video',
+      '视频提示词.md',
+      blockStartLine,
+      blockLabel + ' 有台词但缺少稳定说话人 ID（至少需要 (S1)）。'
+    );
+    return;
+  }
+  for (const [id, names] of namesById) {
+    if (names.size > 1) {
+      addError(
+        errors,
+        'video',
+        '视频提示词.md',
+        blockStartLine,
+        blockLabel + ' 的说话人 ID (S' + id + ') 被多个角色使用：' + Array.from(names).join('、') + '。'
+      );
+    }
+  }
+  for (const [name, ids] of idsByName) {
+    if (ids.size > 1) {
+      addError(
+        errors,
+        'video',
+        '视频提示词.md',
+        blockStartLine,
+        blockLabel + ' 的同一角色 "' + name + '" 使用了多个说话人 ID：' + Array.from(ids).map((id) => '(S' + id + ')').join('、') + '。'
+      );
+    }
+  }
+}
+
 function makeBlocks(lines, starts) {
   return starts.map((start, index) => {
     const end = index + 1 < starts.length ? starts[index + 1].line : lines.length;
@@ -685,7 +1150,7 @@ function makeBlocks(lines, starts) {
   });
 }
 
-function parseVideo(video, scriptScenes, sceneCount, errors, warnings) {
+function parseVideo(video, scriptScenes, sceneCount, errors, warnings, characters) {
   const lines = String(video || '').split('\n');
   const sceneStarts = [];
   const shotStarts = [];
@@ -874,6 +1339,53 @@ function parseVideo(video, scriptScenes, sceneCount, errors, warnings) {
     const fields = parseBlockFields(block.lines, block.startLine, errors, warnings, label);
     const integrated = fields.integrated[0] ? fields.integrated[0].value : '';
     const soundscape = fields.soundscape[0] ? fields.soundscape[0].value : '';
+    const music = fields.music[0] ? fields.music[0].value : '';
+    const scriptScene = scriptScenes[index];
+    const expectedDialogue = scriptScene
+      ? scriptScene.body
+          .map((bodyLine) => parseDialogueLine(bodyLine.text))
+          .filter(Boolean)
+      : [];
+    validateDialogueTags(
+      integrated,
+      label,
+      block.startLine,
+      errors,
+      warnings,
+      characters,
+      expectedDialogue
+    );
+    if (scriptScene) {
+      const sceneTextForCharacters = scriptScene.bodyText || '';
+      for (const character of characters || []) {
+        const names = [character.name].concat(Array.isArray(character.aliases) ? character.aliases : []);
+        const present = (text) =>
+          names.some((name) => {
+            const value = String(name || '').trim();
+            if (!value) return false;
+            const escaped = value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            return new RegExp('(^|[^A-Za-z0-9])' + escaped + '(?=$|[^A-Za-z0-9])', 'i').test(text);
+          });
+        if (present(integrated) && !present(sceneTextForCharacters)) {
+          addWarning(
+            warnings,
+            'characters',
+            '视频提示词.md',
+            block.startLine,
+            label + ' 出现本场剧本未登记的角色 "' + character.name + '"；请确认是否需要加进剧本，或从画面中移除。'
+          );
+        }
+      }
+    }
+    if (music && music.trim().toUpperCase() !== 'N/A' && /[\u3400-\u9fff]/.test(music)) {
+      addWarning(
+        warnings,
+        'video',
+        '视频提示词.md',
+        block.startLine,
+        label + ' 的 non_diegetic_music 建议使用英文描述。'
+      );
+    }
     const labels = extractShotLabels(integrated);
     if (!labels.length) {
       addError(errors, 'video', '视频提示词.md', block.startLine, label + ' 的 integrated_multimodal_description 缺少 [Shot 1]。');
@@ -907,10 +1419,12 @@ function parseVideo(video, scriptScenes, sceneCount, errors, warnings) {
     block.fields = {
       integrated: Boolean(fields.integrated.length),
       soundscape: Boolean(fields.soundscape.length),
+      music: Boolean(fields.music.length),
       shot1: labels.includes(1),
     };
     block.integrated = integrated;
     block.soundscape = soundscape;
+    block.music = music;
   }
 
   const shotGroups = new Map();
@@ -926,6 +1440,47 @@ function parseVideo(video, scriptScenes, sceneCount, errors, warnings) {
         '视频提示词.md',
         group[0].line,
         'shot ID 重复：' + id + '（起始行 ' + group.map((item) => item.line).join('、') + '）'
+      );
+    }
+  }
+
+  const globalIdsByName = new Map();
+  const globalNamesById = new Map();
+  const nameLine = new Map();
+  const idLine = new Map();
+  for (const block of blocks) {
+    if (!block.integrated) continue;
+    const assignments = collectSpeakerAssignments(block.integrated, characters);
+    for (const [name, ids] of assignments.idsByName) {
+      if (!globalIdsByName.has(name)) globalIdsByName.set(name, new Set());
+      if (!nameLine.has(name)) nameLine.set(name, block.startLine);
+      for (const id of ids) globalIdsByName.get(name).add(id);
+    }
+    for (const [id, names] of assignments.namesById) {
+      if (!globalNamesById.has(id)) globalNamesById.set(id, new Set());
+      if (!idLine.has(id)) idLine.set(id, block.startLine);
+      for (const name of names) globalNamesById.get(id).add(name);
+    }
+  }
+  for (const [name, ids] of globalIdsByName) {
+    if (ids.size > 1) {
+      addError(
+        errors,
+        'video',
+        '视频提示词.md',
+        nameLine.get(name) || 0,
+        '同一角色跨视频块使用了多个说话人 ID：' + name + ' → ' + Array.from(ids).map((id) => '(S' + id + ')').join('、') + '。'
+      );
+    }
+  }
+  for (const [id, names] of globalNamesById) {
+    if (names.size > 1) {
+      addError(
+        errors,
+        'video',
+        '视频提示词.md',
+        idLine.get(id) || 0,
+        '同一说话人 ID 跨视频块被多个角色使用：(S' + id + ') → ' + Array.from(names).join('、') + '。'
       );
     }
   }
@@ -946,6 +1501,452 @@ function checkImageCoverage(image, scenes, warnings) {
   } else {
     addWarning(warnings, 'image', image.name, 0, '图片提示词未显式包含场 ID：' + missing.join('、'));
   }
+}
+
+function extractAssetSections(imageText) {
+  const lines = String(imageText || '').split('\n');
+  const sections = [];
+  let current = null;
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
+    const heading = line.match(/^#{2,4}\s+(IMG-[A-Z0-9-]+)\s*(?:·|:|：)?\s*(.*)$/i);
+    if (heading) {
+      current = {
+        id: heading[1].toUpperCase(),
+        title: heading[2].trim(),
+        startLine: index + 1,
+        lines: [],
+      };
+      sections.push(current);
+      continue;
+    }
+    if (/^#{1,4}\s+/.test(line)) {
+      current = null;
+      continue;
+    }
+    if (current) current.lines.push(line);
+  }
+  return sections.map((section) => ({
+    ...section,
+    body: section.lines.join('\n').trim(),
+  }));
+}
+
+function checkImageReferences(image, warnings) {
+  if (!image || !image.exists || !image.text) return;
+  const sections = extractAssetSections(image.text);
+  for (const section of sections) {
+    if (!/^-\s*参考\s*[:：]/m.test(section.body)) {
+      addWarning(
+        warnings,
+        'image',
+        image.name,
+        section.startLine,
+        section.id + ' 缺少 `- 参考：` 行；无法判断应绑定哪张已有图。'
+      );
+    }
+  }
+  const shotHeadings = String(image.text).match(/^#{2,4}\s+SHOT-[A-Z0-9-]+.*$/gim) || [];
+  for (const heading of shotHeadings) {
+    const start = String(image.text).indexOf(heading);
+    const rest = String(image.text).slice(start + heading.length);
+    const nextHeading = rest.search(/^#{1,4}\s+/m);
+    const block = nextHeading >= 0 ? rest.slice(0, nextHeading) : rest;
+    if (!/^-\s*参考\s*[:：]/m.test(block)) {
+      addWarning(warnings, 'image', image.name, 0, '关键帧 ' + heading.replace(/^#+\s*/, '') + ' 缺少 `- 参考：` 行。');
+    }
+  }
+}
+
+function checkVideoReferences(videoInfo, warnings) {
+  for (const block of videoInfo.blocks || []) {
+    const text = block.lines.join('\n');
+    const match = text.match(/^-\s*输入参考图\s*[:：]\s*(.*)$/m);
+    if (!match) {
+      addWarning(warnings, 'video', '视频提示词.md', block.startLine, '视频块缺少 `- 输入参考图：` 行。');
+      continue;
+    }
+    const value = match[1].trim();
+    if (!value || /^(?:无|none|n\/a|无（文生视频）)/i.test(value)) {
+      addWarning(
+        warnings,
+        'video',
+        '视频提示词.md',
+        block.startLine,
+        '视频块仍是纯文生视频，没有绑定首帧；角色跨镜一致性会很弱。'
+      );
+    }
+    if (!/^-\s*模式\s*[:：]\s*I2VA/m.test(text)) {
+      addWarning(warnings, 'video', '视频提示词.md', block.startLine, '视频块缺少 `- 模式：I2VA（首帧）`。');
+    }
+  }
+}
+
+function personKey(value) {
+  return String(value || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\u3400-\u9fff]+/g, '');
+}
+
+function editDistance(left, right) {
+  const a = String(left || '').toLowerCase();
+  const b = String(right || '').toLowerCase();
+  if (!a) return b.length;
+  if (!b) return a.length;
+  let previous = Array.from({ length: b.length + 1 }, (_, index) => index);
+  for (let i = 1; i <= a.length; i += 1) {
+    const current = [i];
+    for (let j = 1; j <= b.length; j += 1) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      current[j] = Math.min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + cost);
+    }
+    previous = current;
+  }
+  return previous[b.length];
+}
+
+function resolveCharacter(characters, rawName) {
+  const key = personKey(rawName);
+  if (!key) return null;
+  for (const character of characters) {
+    const names = [character.name, character.id].concat(Array.isArray(character.aliases) ? character.aliases : []);
+    for (const name of names) {
+      if (name && personKey(name) === key) return character;
+    }
+  }
+  if (key.length >= 4 && !/\d$/.test(key)) {
+    for (const character of characters) {
+      const names = [character.name].concat(Array.isArray(character.aliases) ? character.aliases : []);
+      for (const name of names) {
+        const candidate = personKey(name);
+        if (candidate.length < 4 || /\d$/.test(candidate)) continue;
+        if (key.includes(candidate) || candidate.includes(key)) return character;
+      }
+    }
+  }
+  const fuzzy = [];
+  for (const character of characters) {
+    const names = [character.name].concat(Array.isArray(character.aliases) ? character.aliases : []);
+    for (const name of names) {
+      const candidate = personKey(name);
+      if (candidate.length < 4 || /\d$/.test(candidate)) continue;
+      const limit = key.length >= 8 && candidate.length >= 8 ? 2 : 1;
+      const distance = editDistance(key, candidate);
+      if (distance <= limit) fuzzy.push({ character, distance });
+    }
+  }
+  if (fuzzy.length) {
+    const bestDistance = Math.min(...fuzzy.map((item) => item.distance));
+    const best = Array.from(new Set(fuzzy.filter((item) => item.distance === bestDistance).map((item) => item.character)));
+    if (best.length === 1) return best[0];
+  }
+  return null;
+}
+
+function loadSeriesArchive(target) {
+  try {
+    let filePath = String(target || '');
+    if (!filePath) return null;
+    try {
+      if (fs.statSync(filePath).isDirectory()) filePath = path.join(filePath, '系列档案.json');
+    } catch {
+      filePath = path.join(filePath, '系列档案.json');
+    }
+    const text = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+function checkCharacters(seriesDir, scenes, image, assets, errors, warnings, archiveFile) {
+  const archive = loadSeriesArchive(archiveFile || seriesDir);
+  const characters = archive && Array.isArray(archive.characters) ? archive.characters.filter((item) => item && item.name) : [];
+  const speakers = [];
+  const speakerCounts = new Map();
+
+  for (const asset of assets) {
+    const id = String(asset.id || '').toUpperCase();
+    if (/^IMG-LOC-(?:NIGHT|DAY|DUSK|DAWN|MORNING|EVENING|AFTERNOON|SUNSET|SUNRISE)$/.test(id)) {
+      addError(
+        errors,
+        'assets',
+        '图片提示词.md',
+        0,
+        id + ' 把时段词当成了地点；请改成具体地点名，并复用同一地点资产。'
+      );
+    }
+  }
+
+  for (const scene of scenes) {
+    for (const bodyLine of scene.body) {
+      const dialogue = parseDialogueLine(bodyLine.text);
+      if (!dialogue) continue;
+      speakers.push({ sceneId: scene.id, line: bodyLine.line, raw: dialogue.speaker });
+      const key = personKey(dialogue.speaker);
+      if (key) speakerCounts.set(key, (speakerCounts.get(key) || 0) + 1);
+    }
+  }
+
+  if (!characters.length) {
+    if (speakers.length) {
+      addWarning(
+        warnings,
+        'characters',
+        '系列档案.json',
+        0,
+        '系列档案没有 characters[]；无法校验说话人身份、性别和造型连续性。'
+      );
+    }
+    const derived = [];
+    const derivedSections = extractAssetSections(image && image.text);
+    const derivedById = new Map(derivedSections.map((section) => [section.id, section]));
+    for (const asset of assets.filter((item) => /^IMG-CHAR-/.test(item.id))) {
+      const section = derivedById.get(asset.id);
+      const name = section && section.title ? section.title : asset.id;
+      derived.push({ name, assetId: asset.id, gender: '', aliases: [] });
+    }
+    const groups = new Map();
+    for (const item of derived) {
+      const key = personKey(item.name);
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(item);
+    }
+    for (const [, group] of groups) {
+      if (group.length > 1) {
+        addError(
+          errors,
+          'characters',
+          '图片提示词.md',
+          0,
+          '同一角色存在多个形象资产：' + group.map((item) => item.name + '→' + item.assetId).join('、') + '；跨集会串脸。'
+        );
+      }
+    }
+    const idGroups = new Map();
+    for (const item of derived) {
+      const base = String(item.assetId || '').replace(/-\d+$/, '');
+      if (!idGroups.has(base)) idGroups.set(base, []);
+      idGroups.get(base).push(item.assetId);
+    }
+    for (const [base, ids] of idGroups) {
+      if (ids.length > 1) {
+        addError(
+          errors,
+          'characters',
+          '图片提示词.md',
+          0,
+          '同一角色存在多个形象资产（按 ID 基名）：' + base + ' → ' + ids.join('、') + '；跨集会串脸。'
+        );
+      }
+    }
+    return { characters: derived, speakers, speakerCounts: Array.from(speakerCounts.entries()), byCharacter: [] };
+  }
+
+  const byKey = new Map();
+  for (const character of characters) {
+    const key = personKey(character.name);
+    if (!key) continue;
+    if (!byKey.has(key)) byKey.set(key, []);
+    byKey.get(key).push(character);
+  }
+  for (const [key, group] of byKey) {
+    if (group.length > 1) {
+      addError(
+        errors,
+        'characters',
+        '系列档案.json',
+        0,
+        '同一角色登记了多条记录：' + group.map((item) => item.name).join('、') + '（key=' + key + '）'
+      );
+    }
+  }
+
+  for (const speaker of speakers) {
+    const character = resolveCharacter(characters, speaker.raw);
+    if (!character) {
+      addError(
+        errors,
+        'characters',
+        '剧本.md',
+        speaker.line,
+        '说话人 "' + speaker.raw + '" 未登记在 characters[]；请统一到角色表里的正式姓名或别名。'
+      );
+      continue;
+    }
+    const canonical = String(character.name || '').trim();
+    const raw = String(speaker.raw || '').trim();
+    const aliases = Array.isArray(character.aliases) ? character.aliases : [];
+    const exactAlias = aliases.some((alias) => String(alias).toLowerCase() === raw.toLowerCase());
+    if (raw.toLowerCase() !== canonical.toLowerCase() && !exactAlias) {
+      addWarning(
+        warnings,
+        'characters',
+        '剧本.md',
+        speaker.line,
+        '说话人写法漂移："' + raw + '" 应统一为 "' + canonical + '"。'
+      );
+    }
+  }
+
+  const knownAssetNames = new Set(
+    assets.map((asset) => personKey(String(asset.id || '').replace(/^IMG-(?:CHAR|LOC|PROP)-/i, '')))
+  );
+  const mentionStopWords = new Set([
+    'INT',
+    'EXT',
+    'NIGHT',
+    'DAY',
+    'DUSK',
+    'DAWN',
+    'CCTV',
+    'TV',
+    'OK',
+    'NA',
+    'S1',
+    'S2',
+    'S3',
+    'S4',
+  ]);
+  for (const scene of scenes) {
+    for (const bodyLine of scene.body) {
+      if (parseDialogueLine(bodyLine.text)) continue;
+      const mentions = bodyLine.text.match(/\b[A-Z][A-Z0-9]+(?:\s+[A-Z][A-Z0-9]+)+\b/g) || [];
+      for (const mention of mentions) {
+        const words = mention.split(/\s+/);
+        if (words.some((word) => mentionStopWords.has(word))) continue;
+        if (resolveCharacter(characters, mention)) continue;
+        if (knownAssetNames.has(personKey(mention))) continue;
+        addWarning(
+          warnings,
+          'characters',
+          '剧本.md',
+          bodyLine.line,
+          '动作行出现未登记的角色名 "' + mention + '"；请把它加入 characters[] 或改成已登记角色。'
+        );
+      }
+    }
+  }
+
+  for (const scene of scenes) {
+    for (const bodyLine of scene.body) {
+      if (parseDialogueLine(bodyLine.text)) continue;
+      const lower = bodyLine.text.toLowerCase();
+      for (const character of characters) {
+        const gender = String(character.gender || '').toLowerCase();
+        if (gender !== 'male' && gender !== 'female') continue;
+        const name = String(character.name || '').toLowerCase();
+        if (!name) continue;
+        const index = lower.indexOf(name);
+        if (index < 0) continue;
+        const windowText = lower.slice(Math.max(0, index - 40), index + name.length + 90);
+        const opposite =
+          gender === 'male'
+            ? /\b(?:she|her|hers|woman|female|lady|mother|daughter|sister|wife)\b/
+            : /\b(?:he|him|his|man|male|boy|father|son|brother|husband)\b/;
+        if (opposite.test(windowText)) {
+          addWarning(
+            warnings,
+            'characters',
+            '剧本.md',
+            bodyLine.line,
+            character.name + ' 在角色表中为 ' + gender + '，但这一行附近出现了异性代词/称谓。'
+          );
+        }
+      }
+    }
+  }
+
+  const sections = extractAssetSections(image && image.text);
+  const sectionById = new Map(sections.map((section) => [section.id, section]));
+  const charAssets = assets.filter((asset) => /^IMG-CHAR-/.test(asset.id));
+  const byCharacter = new Map();
+  for (const asset of charAssets) {
+    const section = sectionById.get(asset.id);
+    const title = section ? section.title : '';
+    let character = resolveCharacter(characters, title);
+    if (!character) {
+      character = characters.find((item) => String(item.assetId || '').toUpperCase() === asset.id);
+    }
+    if (!character) {
+      addWarning(
+        warnings,
+        'characters',
+        '图片提示词.md',
+        section ? section.startLine : 0,
+        asset.id + ' 没有绑定到 characters[] 中的角色。'
+      );
+      continue;
+    }
+    if (!byCharacter.has(character.name)) byCharacter.set(character.name, []);
+    byCharacter.get(character.name).push(asset.id);
+
+    const gender = String(character.gender || '').toLowerCase();
+    if ((gender === 'male' || gender === 'female') && section) {
+      const body = section.body.toLowerCase();
+      const maleWords = [' man ', ' male ', ' boy ', ' gentleman ', ' father ', ' son ', ' brother ', ' husband ', ' he ', ' his ', ' him '];
+      const femaleWords = [' woman ', ' female ', ' girl ', ' lady ', ' mother ', ' daughter ', ' sister ', ' wife ', ' she ', ' her ', ' hers '];
+      const ownWords = gender === 'male' ? maleWords : femaleWords;
+      const oppositeWords = gender === 'male' ? femaleWords : maleWords;
+      const countHits = (words) => words.reduce((sum, word) => sum + (body.includes(word) ? 1 : 0), 0);
+      const own = countHits(ownWords);
+      const opposite = countHits(oppositeWords);
+      if (own === 0 && opposite > 0) {
+        addError(
+          errors,
+          'characters',
+          '图片提示词.md',
+          section.startLine,
+          asset.id + ' 的正文与角色表性别冲突：角色表为 ' + gender + '，正文却出现异性代词/称谓。'
+        );
+      } else if (own > 0 && opposite > 0) {
+        addWarning(
+          warnings,
+          'characters',
+          '图片提示词.md',
+          section.startLine,
+          asset.id + ' 的正文同时出现男性和女性代词/称谓，可能发生性别漂移。'
+        );
+      }
+    }
+  }
+
+  for (const [name, ids] of byCharacter) {
+    if (ids.length > 1) {
+      addError(
+        errors,
+        'characters',
+        '图片提示词.md',
+        0,
+        '同一角色存在多个形象资产：' + name + ' → ' + ids.join('、') + '；跨集会串脸。'
+      );
+    }
+  }
+
+  for (const character of characters) {
+    const assetId = String(character.assetId || '').toUpperCase();
+    if (/^(?:LEAD|CLERK|MANAGER|RIDER|WITNESS|PROTAGONIST|ANTAGONIST|GUARD|DOCTOR|NURSE|OFFICER|POLICE)$/i.test(String(character.name || '').trim())) {
+      addWarning(
+        warnings,
+        'characters',
+        '系列档案.json',
+        0,
+        character.name + ' 是职能标签，不是具体人名；建议改成固定人名，职能放进 role/aliases。'
+      );
+    }
+    if (!assetId) {
+      addWarning(warnings, 'characters', '系列档案.json', 0, character.name + ' 还没有绑定 IMG-CHAR 形象锚点。');
+    } else if (!charAssets.some((asset) => asset.id === assetId)) {
+      addWarning(warnings, 'characters', '系列档案.json', 0, character.name + ' 的 assetId 不存在：' + assetId);
+    }
+  }
+
+  return {
+    characters,
+    speakers,
+    speakerCounts: Array.from(speakerCounts.entries()),
+    byCharacter: Array.from(byCharacter.entries()),
+  };
 }
 
 function checkPaths(seriesDir, epDir, errors, warnings) {
@@ -1037,7 +2038,17 @@ function validateAll(args) {
   }
   const assets = scanAssets(files, errors, warnings);
   checkImageCoverage(image, scenes, warnings);
-  const videoInfo = video.text ? parseVideo(video.text, scenes, args.sceneCount, errors, warnings) : { mode: '', blocks: [], shotIds: [] };
+  checkImageReferences(image, warnings);
+  const archiveForVideo = loadSeriesArchive(args.archiveFile || seriesDir);
+  const knownCharacters =
+    archiveForVideo && Array.isArray(archiveForVideo.characters)
+      ? archiveForVideo.characters.filter((item) => item && item.name)
+      : [];
+  const videoInfo = video.text
+    ? parseVideo(video.text, scenes, args.sceneCount, errors, warnings, knownCharacters)
+    : { mode: '', blocks: [], shotIds: [] };
+  checkVideoReferences(videoInfo, warnings);
+  const characterInfo = checkCharacters(seriesDir, scenes, image, assets, errors, warnings, args.archiveFile);
 
   return {
     seriesDir,
@@ -1057,6 +2068,7 @@ function validateAll(args) {
     },
     assets,
     video: videoInfo,
+    characters: characterInfo,
   };
 }
 
@@ -1105,6 +2117,7 @@ function buildReport(result) {
     ['script', '剧本场次'],
     ['placeholders', '占位符'],
     ['assets', '资产 ID'],
+    ['characters', '角色一致性'],
     ['video', '视频块'],
     ['dialogue', '对白预算'],
     ['duration', '时长'],
@@ -1218,13 +2231,41 @@ function buildReport(result) {
     }
   }
   lines.push('');
+  lines.push('## 角色');
+  lines.push('');
+  const characterInfo = result.characters || { characters: [], speakers: [], speakerCounts: [] };
+  if (!characterInfo.characters.length) {
+    lines.push('- 系列档案没有 `characters[]`。');
+  } else {
+    lines.push('| 角色 | 性别 | 年龄 | 默认造型 | 形象资产 | 说话次数 |');
+    lines.push('| --- | --- | --- | --- | --- | ---: |');
+    for (const character of characterInfo.characters) {
+      const speakerCount = characterInfo.speakerCounts.find(([key]) => key === personKey(character.name));
+      lines.push(
+        '| ' +
+          safeCell(character.name) +
+          ' | ' +
+          safeCell(character.gender || '-') +
+          ' | ' +
+          safeCell(character.age || '-') +
+          ' | ' +
+          safeCell(character.wardrobe || '-') +
+          ' | ' +
+          safeCell(character.assetId || '-') +
+          ' | ' +
+          (speakerCount ? speakerCount[1] : 0) +
+          ' |'
+      );
+    }
+  }
+  lines.push('');
   lines.push('## 视频块');
   lines.push('');
   if (!result.video.blocks.length) {
     lines.push('- 未能解析视频块。');
   } else {
-    lines.push('| # | 起始行 | 场 ID | Shot ID | integrated | overall | [Shot 1] |');
-    lines.push('| ---: | ---: | --- | --- | --- | --- | --- |');
+    lines.push('| # | 起始行 | 场 ID | Shot ID | integrated | overall | music | [Shot 1] |');
+    lines.push('| ---: | ---: | --- | --- | --- | --- | --- | --- |');
     result.video.blocks.forEach((block, index) => {
       lines.push(
         '| ' +
@@ -1239,6 +2280,8 @@ function buildReport(result) {
           (block.fields && block.fields.integrated ? '有' : '缺') +
           ' | ' +
           (block.fields && block.fields.soundscape ? '有' : '缺') +
+          ' | ' +
+          (block.fields && block.fields.music ? '有' : '缺') +
           ' | ' +
           (block.fields && block.fields.shot1 ? '有' : '缺') +
           ' |'
@@ -1273,18 +2316,20 @@ function buildReport(result) {
   lines.push('- 剧本必须存在 2-6 个唯一 `## EPxxx-SCxxx` 场标题，且数量等于 CLI 的 `sceneCount`。');
   lines.push('- 剧本标题中的 `INT` / `EXT` / `INT/EXT` 前缀合法；`LOCATION`、`TIME` 以及正文中的 `INT` / `EXT` 占位词视为致命错误。');
   lines.push('- 资产 ID 仅允许 `IMG-(CHAR|LOC|PROP)-[A-Z0-9-]+`，禁止 `UPPERCASE`、`SHORTNAME`、`PLACEHOLDER`、`NAME`、`ID` 等模板词；重复定义视为致命错误。');
-  lines.push('- 每个视频块必须有 `integrated_multimodal_description:` 和 `overall_soundscape:`，且描述中至少包含 `[Shot 1]`。');
-  lines.push('- 仅允许成对的 `<d>...</d>`；其他 `<...>` 视为裸占位符。');
+  lines.push('- 每个视频块必须按顺序包含 `integrated_multimodal_description:`、`overall_soundscape:`、`non_diegetic_music:`，且描述中至少包含 `[Shot 1]`。');
+  lines.push('- `<d>...</d>` 内只允许语言标签和逐字台词；说话人名必须写在 `<d>` 外，并使用稳定的 `(S1)`、`(S2)`。');
+  lines.push('- 仅允许成对的 `<d>...</d>`、H3 参考标签 `<Picture N>`/`<Video N>`/`<Audio N>` 以及 `<scenetrans>`/`<cutoff>`；其他 `<...>` 视为裸占位符。');
+  lines.push('- 每个说话人必须登记在系列档案 `characters[]` 中；同一角色只能有一个 `IMG-CHAR-*` 形象锚点。');
   lines.push('- 报告本身按 UTF-8 无 BOM 写入。');
   lines.push('');
   return lines.join('\n');
 }
 
 function parseArgs(argv) {
-  if (argv.length !== 5) {
-    return { error: '需要 5 个参数，实际收到 ' + argv.length + ' 个。' };
+  if (argv.length !== 5 && argv.length !== 6) {
+    return { error: '需要 5 或 6 个参数，实际收到 ' + argv.length + ' 个。' };
   }
-  const [seriesDir, epDir, epRaw, shotRaw, countRaw] = argv;
+  const [seriesDir, epDir, epRaw, shotRaw, countRaw, archiveFile] = argv;
   if (!seriesDir || !seriesDir.trim() || !epDir || !epDir.trim()) {
     return { error: 'seriesDir 和 epDir 不能为空。' };
   }
@@ -1303,7 +2348,7 @@ function parseArgs(argv) {
   if (!Number.isInteger(sceneCount) || sceneCount <= 0) {
     return { error: 'sceneCount 必须是大于 0 的整数。' };
   }
-  return { seriesDir, epDir, epSeconds, shotSeconds, sceneCount };
+  return { seriesDir, epDir, epSeconds, shotSeconds, sceneCount, archiveFile: archiveFile || '' };
 }
 
 function main() {

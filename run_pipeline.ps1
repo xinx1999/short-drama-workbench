@@ -155,6 +155,235 @@ function Get-NormalizedName {
     return (([string]$Text).Trim().ToLowerInvariant())
 }
 
+function Get-PersonKey {
+    param([string]$Text)
+    $value = ([string]$Text).Trim().ToLowerInvariant()
+    $value = $value -replace '[^a-z0-9\u4e00-\u9fff]', ''
+    return $value
+}
+
+function Get-EditDistance {
+    param([string]$Left, [string]$Right)
+    $a = ([string]$Left).ToLowerInvariant()
+    $b = ([string]$Right).ToLowerInvariant()
+    if (-not $a) { return $b.Length }
+    if (-not $b) { return $a.Length }
+    $previous = New-Object int[] ($b.Length + 1)
+    for ($j = 0; $j -le $b.Length; $j++) { $previous[$j] = $j }
+    for ($i = 1; $i -le $a.Length; $i++) {
+        $current = New-Object int[] ($b.Length + 1)
+        $current[0] = $i
+        for ($j = 1; $j -le $b.Length; $j++) {
+            $cost = if ($a[$i - 1] -eq $b[$j - 1]) { 0 } else { 1 }
+            $current[$j] = [Math]::Min(
+                [Math]::Min($previous[$j] + 1, $current[$j - 1] + 1),
+                $previous[$j - 1] + $cost
+            )
+        }
+        $previous = $current
+    }
+    return $previous[$b.Length]
+}
+
+function Get-CharacterBible {
+    param($Archive)
+    $characters = @(@($Archive.characters) | Where-Object { $_ -and $_.name })
+    if ($characters.Count -eq 0) {
+        return 'Canonical characters: none registered yet.'
+    }
+    $parts = @('Canonical characters (locked; reuse these exact names, genders and outfits):')
+    foreach ($character in $characters) {
+        $bits = @([string]$character.name)
+        $aliases = @($character.aliases | Where-Object { $_ })
+        if ($aliases.Count -gt 0) { $bits += 'aliases=' + ($aliases -join '/') }
+        if ($character.gender) { $bits += 'gender=' + [string]$character.gender }
+        if ($character.age) { $bits += 'age=' + [string]$character.age }
+        if ($character.build) { $bits += 'build=' + [string]$character.build }
+        if ($character.hair) { $bits += 'hair=' + [string]$character.hair }
+        if ($character.wardrobe) { $bits += 'wardrobe=' + [string]$character.wardrobe }
+        if ($character.voice) { $bits += 'voice=' + [string]$character.voice }
+        if ($character.assetId) { $bits += 'asset=' + [string]$character.assetId }
+        $parts += '- ' + ($bits -join '; ')
+    }
+    return ($parts -join "`n")
+}
+
+function Get-CharacterSpeakerIdMap {
+    param($Archive)
+    $map = @{}
+    $index = 1
+    foreach ($character in @($Archive.characters)) {
+        if (-not $character -or -not $character.name) { continue }
+        $key = Get-PersonKey $character.name
+        if (-not $key -or $map.ContainsKey($key)) { continue }
+        $map[$key] = 'S' + $index
+        $index++
+    }
+    return $map
+}
+
+function Find-Character {
+    param($Archive, [string]$Name)
+    $key = Get-PersonKey $Name
+    if (-not $key) { return $null }
+    foreach ($character in @($Archive.characters)) {
+        if (-not $character) { continue }
+        $names = @($character.name, $character.id, $character.role) + @($character.aliases)
+        foreach ($candidate in $names) {
+            if ($candidate -and (Get-PersonKey $candidate) -eq $key) {
+                return $character
+            }
+        }
+    }
+    if ($key.Length -ge 4 -and $key -notmatch '\d$') {
+        foreach ($character in @($Archive.characters)) {
+            if (-not $character) { continue }
+            $names = @($character.name) + @($character.aliases)
+            foreach ($candidate in $names) {
+                $candidateKey = Get-PersonKey $candidate
+                if ($candidateKey.Length -lt 4 -or $candidateKey -match '\d$') { continue }
+                if ($key.Contains($candidateKey) -or $candidateKey.Contains($key)) {
+                    return $character
+                }
+            }
+        }
+    }
+    $fuzzy = @()
+    foreach ($character in @($Archive.characters)) {
+        if (-not $character) { continue }
+        $names = @($character.name) + @($character.aliases)
+        foreach ($candidate in $names) {
+            $candidateKey = Get-PersonKey $candidate
+            if ($candidateKey.Length -lt 4 -or $candidateKey -match '\d$') { continue }
+            $limit = if ($key.Length -ge 8 -and $candidateKey.Length -ge 8) { 2 } else { 1 }
+            $distance = Get-EditDistance $key $candidateKey
+            if ($distance -le $limit) {
+                $fuzzy += [pscustomobject]@{ character = $character; distance = $distance }
+            }
+        }
+    }
+    if ($fuzzy.Count -gt 0) {
+        $bestDistance = ($fuzzy | Measure-Object -Property distance -Minimum).Minimum
+        $best = @($fuzzy | Where-Object { $_.distance -eq $bestDistance } | ForEach-Object { $_.character } | Select-Object -Unique)
+        if ($best.Count -eq 1) {
+            return $best[0]
+        }
+    }
+    return $null
+}
+
+function New-Character {
+    param(
+        $Archive,
+        [string]$Name,
+        [string]$Role = '',
+        [string]$Gender = '',
+        [string]$Age = '',
+        [string]$Build = '',
+        [string]$Hair = '',
+        [string]$Wardrobe = '',
+        [string]$Voice = '',
+        [string]$Notes = ''
+    )
+    $cleanName = ([string]$Name).Trim()
+    $cleanName = $cleanName -replace '\s*\([^)]*\)\s*$', ''
+    $cleanName = $cleanName -replace '(?i)\s*[-–—]\s*(?:alias|voice only|off-screen|offscreen)\s*$', ''
+    if (-not $cleanName) { return $null }
+    $existing = Find-Character $Archive $cleanName
+    if ($existing) {
+        $aliases = @($existing.aliases | Where-Object { $_ })
+        if ((Get-PersonKey $cleanName) -ne (Get-PersonKey $existing.name) -and $aliases -notcontains $cleanName) {
+            $existing.aliases = @($aliases + $cleanName)
+        }
+        if ($Role -and -not $existing.role) { $existing.role = $Role }
+        if ($Gender -and -not $existing.gender) { $existing.gender = $Gender }
+        if ($Age -and -not $existing.age) { $existing.age = $Age }
+        if ($Build -and -not $existing.build) { $existing.build = $Build }
+        if ($Hair -and -not $existing.hair) { $existing.hair = $Hair }
+        if ($Wardrobe -and -not $existing.wardrobe) { $existing.wardrobe = $Wardrobe }
+        if ($Voice -and -not $existing.voice) { $existing.voice = $Voice }
+        if ($Notes -and -not $existing.notes) { $existing.notes = $Notes }
+        return $existing
+    }
+    $used = @{}
+    foreach ($character in @($Archive.characters)) {
+        if ($character -and $character.id) { $used[$character.id] = $true }
+    }
+    $base = 'CHAR-' + (Get-Slug $cleanName)
+    $id = $base
+    $suffix = 2
+    while ($used.ContainsKey($id)) {
+        $id = $base + '-' + $suffix
+        $suffix++
+    }
+    $character = [ordered]@{
+        id = $id
+        name = $cleanName
+        aliases = @()
+        role = $Role
+        gender = $Gender
+        age = $Age
+        build = $Build
+        hair = $Hair
+        wardrobe = $Wardrobe
+        voice = $Voice
+        assetId = ''
+        firstEp = ''
+        lastEp = ''
+        notes = $Notes
+    }
+    $Archive.characters = @($Archive.characters) + $character
+    return $character
+}
+
+function Get-SceneSpeakerNames {
+    param([string]$SceneText)
+    return @(Get-SceneSpeakers $SceneText)
+}
+
+function Normalize-SceneSpeakers {
+    param([string]$SceneText, $Archive)
+    $out = @()
+    foreach ($line in @($SceneText -split "`r?`n")) {
+        $line = $line -replace '\*\*|__', ''
+        if ($line -match '^([A-Z][A-Z0-9 _-]{1,30})\s*(\([^)]*\))?\s*:\s*(.+)$') {
+            $raw = $Matches[1].Trim()
+            $hint = [string]$Matches[2]
+            $value = [string]$Matches[3]
+            if ($hint -match '(?i)^\(\s*(?:no\s*hint|none|n/?a|optional|neutral|no\s*delivery)\s*\)$') {
+                $hint = ''
+            }
+            $character = Find-Character $Archive $raw
+            if ($character) {
+                $line = [string]$character.name + $(if ($hint) { ' ' + $hint } else { '' }) + ': ' + $value
+            }
+        }
+        $out += $line
+    }
+    return ($out -join "`n")
+}
+
+function Get-DialogueWordCount {
+    param([string]$Text)
+    $total = 0
+    foreach ($line in @($Text -split "`r?`n")) {
+        if ($line -match '^[A-Z][A-Z0-9 _-]{1,30}\s*(?:\([^)]*\))?\s*:\s*(.+)$') {
+            $value = [string]$Matches[1]
+            $ascii = [regex]::Matches($value, "[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*").Count
+            $cjk = [regex]::Matches($value, '[\u4e00-\u9fff]').Count
+            $total += $ascii + $cjk
+        }
+    }
+    return $total
+}
+
+function Get-DialogueKey {
+    param([string]$Text)
+    $value = ([string]$Text).ToLowerInvariant()
+    $value = $value -replace '[^a-z0-9\u4e00-\u9fff]+', ' '
+    return ($value -replace '\s+', ' ').Trim()
+}
+
 function Get-StateBefore {
     param($Archive, [string]$EpisodeId)
     $number = Get-EpisodeNumber $EpisodeId
@@ -346,7 +575,8 @@ function Invoke-Validator {
         [string]$StageDir,
         [int]$EpSecondsValue,
         [int]$ShotSecondsValue,
-        [int]$SceneCountValue
+        [int]$SceneCountValue,
+        [string]$ArchiveFile = ''
     )
     if (-not (Test-Path -LiteralPath $script:Validator)) {
         throw '缺少校验器：' + $script:Validator
@@ -355,15 +585,24 @@ function Invoke-Validator {
         (Quote-Argument $script:SeriesDir) + ' ' +
         (Quote-Argument $StageDir) + ' ' +
         $EpSecondsValue + ' ' + $ShotSecondsValue + ' ' + $SceneCountValue
+    if ($ArchiveFile) {
+        $arguments += ' ' + (Quote-Argument $ArchiveFile)
+    }
     $result = Invoke-ProcessCapture -FileName $script:NodeExe -Arguments $arguments -TimeoutMs 60000
     if ($result.ExitCode -ne 0) {
-        $detail = @(
+        $stdoutLines = @(
             ([string]$result.StdOut) -split "`r?`n" |
                 Where-Object { $_.Trim() } |
                 Select-Object -Last 8
-        ) -join ' | '
+        )
+        $stderrLines = @(
+            ([string]$result.StdErr) -split "`r?`n" |
+                Where-Object { $_.Trim() } |
+                Select-Object -Last 8
+        )
+        $detail = @($stdoutLines + $stderrLines) -join ' | '
         if (-not $detail) {
-            $detail = ([string]$result.StdErr).Trim()
+            $detail = '校验器没有输出'
         }
         throw ('产物校验失败：' + $detail)
     }
@@ -389,6 +628,10 @@ function Get-BibleText {
             $parts += ('- ' + $episode.id + ' ' + [string]$episode.title + ': ' + [string]$episode.summary)
         }
     }
+    $characterBible = Get-CharacterBible $Archive
+    if ($characterBible) {
+        $parts += $characterBible
+    }
     $assets = @(@($Archive.assets) | Where-Object { $_ -and $_.id } | Select-Object -Last 20)
     if ($assets.Count -gt 0) {
         $parts += 'Locked visual assets:'
@@ -411,11 +654,71 @@ function Get-PlanLocations {
     )
 }
 
+function Test-RoleLabelName {
+    param([string]$Name)
+    $value = ([string]$Name).Trim()
+    if (-not $value) { return $true }
+    $value = $value -replace '(?i)^(?:THE|A|AN)\s+', ''
+    return $value -match '^(?i:LEAD|CLERK|MANAGER|RIDER|WITNESS|PROTAGONIST|ANTAGONIST|GUARD|DOCTOR|NURSE|OFFICER|POLICE|SECURITY|SECURITY GUARD|STRANGER|CUSTOMER|BOSS|FATHER|MOTHER|SON|DAUGHTER|HUSBAND|WIFE|NARRATOR|VOICE|MAN|WOMAN|BOY|GIRL|OLD MAN|OLD WOMAN|店员|经理|老板|见证人|骑手|主角|反派|保安|医生|护士|警察|陌生人|顾客|旁白|老人|男人|女人|男孩|女孩)$'
+}
+
+function Get-ConcreteCastNames {
+    param([string]$Text, $Archive = $null)
+    if (-not $Archive) { $Archive = $script:Archive }
+    $names = @()
+    foreach ($name in @(Get-PlanLocations $Text)) {
+        $clean = ([string]$name).Trim()
+        $clean = $clean -replace '\s*\([^)]*\)\s*$', ''
+        $clean = $clean -replace '(?i)\s*[-–—]\s*(?:alias|voice only|off-screen|offscreen)\s*$', ''
+        if (-not $clean) { continue }
+        if ($clean -match '^(?:NONE|N/A|NA|无|暂无)$') { continue }
+        if (Test-RoleLabelName $clean) {
+            $known = Find-Character $Archive $clean
+            if ($known -and $known.name) {
+                $names += [string]$known.name
+            }
+            continue
+        }
+        $names += $clean
+    }
+    return @($names | Select-Object -Unique)
+}
+
+function Get-CastNamesFromText {
+    param([string]$Text)
+    $blocked = @(
+        'TITLE', 'BEATS', 'SCENE', 'CAST', 'LOCATIONS', 'LOCATION', 'PROPS', 'HOOK', 'STATE',
+        'INT', 'EXT', 'NIGHT', 'DAY', 'DUSK', 'DAWN', 'MORNING', 'EVENING', 'AFTERNOON',
+        'STORE', 'ROOM', 'ALLEY', 'STREET', 'HOUSE', 'OFFICE', 'CITY', 'BUILDING', 'PARKING',
+        'LEAD', 'CLERK', 'MANAGER', 'RIDER', 'WITNESS', 'EMPLOYEE', 'BOSS', 'GUARD', 'DOCTOR',
+        'NURSE', 'OFFICER', 'POLICE', 'SECURITY', 'CUSTOMER', 'STRANGER', 'MAN', 'WOMAN', 'BOY', 'GIRL'
+    )
+    $names = @()
+    foreach ($match in [regex]::Matches([string]$Text, '(?m)\b([A-Z][A-Z0-9]+(?:\s+[A-Z][A-Z0-9]+){1,3})\b')) {
+        $candidate = $match.Groups[1].Value.Trim()
+        $words = @($candidate -split '\s+' | Where-Object { $_ })
+        if ($words.Count -lt 2 -or $words.Count -gt 4) { continue }
+        if (@($words | Where-Object { $blocked -contains $_ }).Count -gt 0) { continue }
+        if ($candidate -match '^EP\d' -or $candidate -match '\bSC\d+\b') { continue }
+        if ($names -notcontains $candidate) { $names += $candidate }
+    }
+    return @($names | Select-Object -First 4)
+}
+
 function Get-SceneToken {
     param([string]$Text, [string]$Fallback)
     $token = ([string]$Text).ToUpperInvariant() -replace '[^A-Z0-9 ]+', ' '
     $token = ($token -replace '\s+', ' ').Trim()
-    if (-not $token) {
+    $blocked = @('NIGHT', 'DAY', 'DUSK', 'DAWN', 'MORNING', 'EVENING', 'AFTERNOON', 'SUNSET', 'SUNRISE', 'INT', 'EXT', 'INTERIOR', 'EXTERIOR', 'LOCATION', 'TIME')
+    $tokens = @($token -split '\s+' | Where-Object { $_ })
+    if ($tokens.Count -eq 0) {
+        return $Fallback
+    }
+    $blockedCount = @($tokens | Where-Object { $blocked -contains $_ }).Count
+    if ($blockedCount -eq $tokens.Count) {
+        return $Fallback
+    }
+    if ($token.Length -gt 48 -or $tokens.Count -gt 6) {
         return $Fallback
     }
     return $token
@@ -444,15 +747,39 @@ function Normalize-Scene {
         if ($trimmed -match '^(?:INT|EXT)\s*[·.]') { continue }
         if ($trimmed -match '^(?:LOCATION|TIME|INT/EXT)\b') { continue }
         if ($trimmed -match '^(?:TITLE|CAST|LOCATIONS|PROPS|HOOK|STATE)\s*:') { continue }
+        if ($trimmed -match '(?i)^\[?\s*\*?\s*\(?\s*(?:dialogue|word|line)\s*count\b') { continue }
+        if ($trimmed -match '(?i)^\[?\s*(?:note|continuity|self-check)\s*:') { continue }
         $body += $trimmed
     }
 
     $cleanLines = @()
     foreach ($line in $body) {
         $value = $line.Trim()
+        $value = $value -replace '\*\*|__', ''
         if (-not $value) { continue }
         if ($value -match '\b(?:LOCATION|TIME|INT/EXT|PLACEHOLDER|CONCRETE_NAME|UPPERCASE|SHORTNAME)\b') {
             continue
+        }
+        if ($value -match '^\[?\s*["“](.+?)["”]\s*,?\s*([A-Z][A-Z0-9 _-]{1,30})\s+(?:says|said|warns|warned|whispers|whispered|shouts|shouted|asks|asked|replies|replied|mutters|muttered|yells|yelled|adds|added)\b') {
+            $cleanLines += ($Matches[2].Trim() + ': ' + $Matches[1].Trim())
+            continue
+        }
+        if ($value -match '^\[?\s*([A-Z][A-Z0-9 _-]{1,30})\s+(?:says|said|warns|warned|whispers|whispered|shouts|shouted|asks|asked|replies|replied|mutters|muttered|yells|yelled|adds|added)\b[^\]]*["“](.+?)["”]') {
+            $cleanLines += ($Matches[1].Trim() + ': ' + $Matches[2].Trim())
+            continue
+        }
+        if ($value -match '^\[\s*([A-Z][A-Z0-9 _-]{1,30})\s*(\([^)]*\))?\s*:\s*(.+?)\s*\]$') {
+            $speaker = $Matches[1].Trim()
+            $hint = [string]$Matches[2]
+            $dialogue = [string]$Matches[3]
+            if ($hint -match '(?i)^\(\s*(?:no\s*hint|none|n/?a|optional|neutral|no\s*delivery)\s*\)$') {
+                $hint = ''
+            }
+            $dialogue = $dialogue.Trim().Trim('"', '“', '”')
+            if ($dialogue) {
+                $cleanLines += ($speaker + $(if ($hint) { ' ' + $hint } else { '' }) + ': ' + $dialogue)
+                continue
+            }
         }
         if ($value -match '^\[.*\]$') {
             $cleanLines += $value
@@ -465,15 +792,20 @@ function Normalize-Scene {
         }
     }
 
-    while ($cleanLines.Count -lt 3) {
-        $cleanLines += '[The scene holds on the moment as the situation changes.]'
-    }
     if ($cleanLines.Count -gt 6) {
         $cleanLines = @($cleanLines[0..5])
     }
 
     $heading = '## ' + $EpisodeId + '-SC' + $SceneNumber.ToString('000') + ' INT · ' + $Location + ' · ' + $TimeOfDay
     return $heading + "`n" + ($cleanLines -join "`n")
+}
+
+function Get-SceneBodyLineCount {
+    param([string]$SceneText)
+    return @(
+        $SceneText -split "`r?`n" |
+            Where-Object { $_.Trim() -and $_ -notmatch '^##\s+' }
+    ).Count
 }
 
 function Get-SceneSpeakers {
@@ -499,14 +831,14 @@ function Get-SceneDialogue {
 function Find-Asset {
     param($Archive, [string]$Kind, [string]$Cn, [string]$En)
     $wanted = @(
-        (Get-NormalizedName $Cn),
-        (Get-NormalizedName $En)
+        (Get-PersonKey $Cn),
+        (Get-PersonKey $En)
     ) | Where-Object { $_ }
     foreach ($asset in @($Archive.assets)) {
         if (-not $asset -or $asset.kind -ne $Kind) { continue }
         $names = @($asset.cn, $asset.en) + @($asset.aliases)
         foreach ($name in $names) {
-            if ($name -and ($wanted -contains (Get-NormalizedName $name))) {
+            if ($name -and ($wanted -contains (Get-PersonKey $name))) {
                 return $asset
             }
         }
@@ -516,11 +848,29 @@ function Find-Asset {
 
 function New-Asset {
     param($Archive, [string]$Kind, [string]$Cn, [string]$En, [string]$Facts)
+    $character = $null
+    if ($Kind -eq 'CHAR') {
+        $character = Find-Character $Archive $En
+        if (-not $character) { $character = Find-Character $Archive $Cn }
+        if ($character) {
+            $En = [string]$character.name
+            if (-not $Cn) { $Cn = $En }
+            if ($character.assetId) {
+                foreach ($asset in @($Archive.assets)) {
+                    if ($asset -and $asset.id -eq $character.assetId) {
+                        if ($Facts -and -not $asset.facts) { $asset.facts = $Facts }
+                        return $asset
+                    }
+                }
+            }
+        }
+    }
     $existing = Find-Asset $Archive $Kind $Cn $En
     if ($existing) {
         if ($Facts -and -not $existing.facts) { $existing.facts = $Facts }
         if ($En -and -not $existing.en) { $existing.en = $En }
         if ($Cn -and -not $existing.cn) { $existing.cn = $Cn }
+        if ($character -and -not $character.assetId) { $character.assetId = [string]$existing.id }
         return $existing
     }
     $used = @{}
@@ -546,11 +896,22 @@ function New-Asset {
         lastEp = ''
     }
     $Archive.assets = @($Archive.assets) + $asset
+    if ($character) {
+        $character.assetId = [string]$asset.id
+        if (-not $character.firstEp) { $character.firstEp = '' }
+    }
     return $asset
 }
 
 function Get-AssetEntries {
     param([string]$ScriptText, $Plan, [string]$EpisodeId)
+    $knownCharacters = Get-CharacterBible $script:Archive
+    $knownAssets = @(
+        @($script:Archive.assets) |
+            Where-Object { $_ -and $_.id } |
+            Select-Object -Last 30 |
+            ForEach-Object { '- ' + $_.id + ' (' + $_.kind + ', ' + [string]$_.en + ')' }
+    ) -join "`n"
     $prompt = @"
 Read this short-drama episode script and extract only the visual assets needed for continuity.
 Output 1-8 lines, one asset per line, exactly:
@@ -558,6 +919,12 @@ ASSET|CHAR|Chinese name or English name|ENGLISH NAME|permanent visual facts in E
 ASSET|LOC|Chinese name or English name|ENGLISH LOCATION|fixed spatial anchors in English
 ASSET|PROP|Chinese name or English name|ENGLISH PROP|shape, material, condition and scale in English
 Use real names from the script. Never use UPPERCASE_ID, NAME, PLACEHOLDER or other template words. No prose, headings, bullets or code fences.
+Reuse an existing character or asset whenever it is the same entity. Do not create a second spelling, a "-2" variant, or a new outfit for an existing character.
+
+$knownCharacters
+
+Known locked assets:
+$knownAssets
 
 Script:
 $ScriptText
@@ -590,6 +957,7 @@ $ScriptText
         if (-not $cn) { $cn = $en }
         if (-not $en) { $en = $cn }
         if (-not $cn -or -not $en) { continue }
+        if ($kind -eq 'CHAR' -and (Test-RoleLabelName $cn)) { continue }
         $entries += [ordered]@{ kind = $kind; cn = $cn; en = $en; facts = $facts }
     }
 
@@ -613,14 +981,266 @@ $ScriptText
     }
 
     if ($entries.Count -eq 0) {
+        $lead = @($script:Archive.characters | Where-Object { $_ -and $_.name } | Select-Object -First 1)
+        if ($lead.Count -eq 0) {
+            throw '资产清单为空，且角色表没有可用角色；拒绝生成 LEAD 占位资产。'
+        }
         $entries += [ordered]@{
             kind = 'CHAR'
-            cn = 'LEAD'
-            en = 'LEAD'
+            cn = [string]$lead[0].name
+            en = [string]$lead[0].name
             facts = 'Consistent lead character identity, one outfit, stable face and build across every shot.'
         }
     }
     return @($entries)
+}
+
+function Sync-CharactersFromCast {
+    param($Archive, [string]$CastText)
+    $created = @()
+    foreach ($name in @(Get-ConcreteCastNames -Text $CastText -Archive $Archive)) {
+        $character = New-Character $Archive $name
+        if ($character) { $created += $character }
+    }
+    return @($created)
+}
+
+function Parse-CharacterLine {
+    param([string]$Line)
+    $value = ([string]$Line).Trim()
+    if ($value -match '^CHARACTER\s*\|') {
+        $value = $value -replace '^CHARACTER\s*\|', ''
+    }
+    $parts = @($value -split '\|' | ForEach-Object { $_.Trim() })
+    if ($parts.Count -lt 4) { return $null }
+    $genderIndex = -1
+    $genderValue = ''
+    for ($index = 0; $index -lt $parts.Count; $index++) {
+        if ($parts[$index] -match '(?i)\b(male|masculine|man|female|feminine|woman|nonbinary|non-binary|unknown)\b') {
+            $genderIndex = $index
+            $genderValue = $Matches[1]
+            break
+        }
+        if ($parts[$index] -match '^(?i:m|f)$') {
+            $genderIndex = $index
+            $genderValue = $parts[$index]
+            break
+        }
+    }
+    if ($genderIndex -lt 1) { return $null }
+    $name = $parts[0]
+    if (-not $name) { return $null }
+    if ($parts.Count -lt 8) {
+        $details = (@($parts | Select-Object -Skip ($genderIndex + 1)) -join ', ').Trim()
+        $role = ([string]$parts[$genderIndex] -replace '(?i)\b(male|masculine|man|female|feminine|woman|nonbinary|non-binary|unknown|m|f)\b', '' -replace '\([^)]*\)', '').Trim(' ', ',', ';', ':', '-', '–', '—')
+        $age = ''
+        if ($details -match '(?i)\b(\d{1,2}(?:s)?|twenties|thirties|forties|fifties|sixties|seventies)\b') {
+            $age = $Matches[1]
+        }
+        $build = ''
+        if ($details -match '(?i)\b(slim|lean|athletic|average build|medium build|heavy|stocky|muscular|petite)\b') {
+            $build = $Matches[1]
+        }
+        $hair = ''
+        if ($details -match '(?i)([^,.;]*\bhair\b[^,.;]*)') {
+            $hair = $Matches[1].Trim()
+        }
+        $wardrobe = ''
+        if ($details -match '(?i)([^,.;]*\b(?:uniform|shirt|coat|suit|blouse|dress|jacket|pants|slacks|jeans|boots|shoes|scarf|hat)\b[^,.;]*)') {
+            $wardrobe = $Matches[1].Trim()
+        }
+        $voice = ''
+        if ($details -match '(?i)\bvoice\s+([^,.;]+)') {
+            $voice = $Matches[1].Trim()
+        }
+        $gender = $genderValue
+        if ($gender -match '^(?i:male|masculine|man|m)$') { $gender = 'male' }
+        if ($gender -match '^(?i:female|feminine|woman|f)$') { $gender = 'female' }
+        $aliases = @()
+        foreach ($part in @($parts | Select-Object -Skip 1)) {
+            foreach ($piece in @(([string]$part) -split '[,，;；/]')) {
+                $candidate = $piece.Trim()
+                if (-not $candidate) { continue }
+                if ((Get-PersonKey $candidate) -eq (Get-PersonKey $name)) { continue }
+                if ($role -and (Get-PersonKey $candidate) -eq (Get-PersonKey $role)) { continue }
+                if (Test-RoleLabelName $candidate -and $aliases -notcontains $candidate) {
+                    $aliases += $candidate
+                }
+            }
+        }
+        return [pscustomobject]@{
+            name = $name
+            aliases = @($aliases)
+            role = $role
+            gender = $gender
+            age = $age
+            build = $build
+            hair = $hair
+            wardrobe = $wardrobe
+            voice = $voice
+        }
+    }
+    $role = ''
+    for ($index = $genderIndex - 1; $index -ge 1; $index--) {
+        if ($parts[$index]) {
+            $role = $parts[$index]
+            break
+        }
+    }
+    $age = if ($genderIndex + 1 -lt $parts.Count) { $parts[$genderIndex + 1] } else { '' }
+    $build = if ($genderIndex + 2 -lt $parts.Count) { $parts[$genderIndex + 2] } else { '' }
+    $hair = if ($genderIndex + 3 -lt $parts.Count) { $parts[$genderIndex + 3] } else { '' }
+    $wardrobe = if ($genderIndex + 4 -lt $parts.Count) { $parts[$genderIndex + 4] } else { '' }
+    $voice = if ($genderIndex + 5 -lt $parts.Count) {
+        ($parts[($genderIndex + 5)..($parts.Count - 1)] -join ', ')
+    }
+    else {
+        ''
+    }
+    $gender = $genderValue
+    if ($gender -match '^(?i:male|masculine|man|m)$') { $gender = 'male' }
+    if ($gender -match '^(?i:female|feminine|woman|f)$') { $gender = 'female' }
+    $aliases = @()
+    for ($index = 1; $index -lt $genderIndex; $index++) {
+        if ($parts[$index] -and $parts[$index] -ne $role -and $parts[$index] -notmatch '^(?i:none|n/a|na|-|无)$') {
+            $aliases += $parts[$index]
+        }
+    }
+    if ($role -match '[,，;；/]') {
+        $rolePieces = @($role -split '[,，;；/]' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        if ($rolePieces.Count -gt 0) { $role = $rolePieces[-1] }
+        foreach ($piece in $rolePieces) { $aliases += $piece }
+    }
+    $cleanAliases = @()
+    foreach ($alias in @($aliases)) {
+        foreach ($piece in @(([string]$alias) -split '[,，;；/]')) {
+            $candidate = $piece.Trim()
+            if (-not $candidate) { continue }
+            if ($candidate -match '^(?i:none|n/a|na|-|无)$') { continue }
+            if ((Get-PersonKey $candidate) -eq (Get-PersonKey $name)) { continue }
+            if ($role -and (Get-PersonKey $candidate) -eq (Get-PersonKey $role)) { continue }
+            if ($cleanAliases -notcontains $candidate) { $cleanAliases += $candidate }
+        }
+    }
+    $clothingPattern = '(?i)\b(shirt|jacket|coat|suit|dress|blouse|uniform|hoodie|sweater|trousers|pants|skirt|robe|cloak|armor|boots|shoes|hat|cap|scarf|gloves)\b'
+    if ($hair) {
+        $hairSegments = @($hair -split '[,;]' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        $hairClothes = @($hairSegments | Where-Object { $_ -match $clothingPattern })
+        if ($hairClothes.Count -gt 0) {
+            if (-not $wardrobe) {
+                $wardrobe = ($hairClothes -join ', ')
+            }
+            $hair = (@($hairSegments | Where-Object { $_ -notmatch $clothingPattern }) -join ', ')
+        }
+    }
+    if ($build) {
+        $buildSegments = @($build -split '[,;]' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        $buildClothes = @($buildSegments | Where-Object { $_ -match $clothingPattern })
+        if ($buildClothes.Count -gt 0) {
+            if (-not $wardrobe) {
+                $wardrobe = ($buildClothes -join ', ')
+            }
+            $build = (@($buildSegments | Where-Object { $_ -notmatch $clothingPattern }) -join ', ')
+        }
+    }
+    return [pscustomobject]@{
+        name = $name
+        aliases = @($cleanAliases)
+        role = $role
+        gender = $gender
+        age = $age
+        build = $build
+        hair = $hair
+        wardrobe = $wardrobe
+        voice = $voice
+    }
+}
+
+function Get-CharacterSheet {
+    param($Archive, $Plan, [string]$StateBefore, [string]$EpisodeId)
+    $cast = @(Get-PlanLocations $Plan.cast)
+    if ($cast.Count -eq 0) { return }
+    $existing = Get-CharacterBible $Archive
+    $prompt = @"
+You are the casting and continuity designer for a short-drama episode. Work in English.
+Output one line per character, exactly in this pipe format, with no prose, headings or code fences:
+CHARACTER|EXACT NAME|aliases comma separated|role|gender|age|build|hair|wardrobe|voice
+Episode: $EpisodeId
+Premise: $script:PremiseValue
+State before this episode: $StateBefore
+
+Existing canonical characters (these fields are locked; do not change them):
+$existing
+
+Characters who must appear in this episode:
+$($cast -join ', ')
+
+Rules:
+- If a cast member is the same person as an existing character, reuse the existing exact name and copy the locked fields unchanged.
+- If the cast list uses a role label (LEAD, CLERK, MANAGER, RIDER, WITNESS), invent one concrete personal name for that person and put the role label in aliases. Use that personal name everywhere afterwards.
+- Never invent a second spelling, a "-2" variant, a gender flip, or a new default outfit for an existing character.
+- One default wardrobe per character. Scene-specific damage, rain or lighting belongs in the shot, not in this locked sheet.
+- Keep permanent identity anchors only: age, build, face, hair, permanent marks, one outfit, voice.
+"@
+    try {
+        $raw = Invoke-ModelText -Role 'story' -Prompt $prompt -NumPredict 900 -Attempts 2
+        if ($env:SHORTDRAMA_DEBUG) {
+            [Console]::Error.WriteLine('[debug] 角色表原始输出：' + (Clip-Text $raw 900))
+        }
+        $parsedAny = $false
+        foreach ($line in @($raw -split "`r?`n")) {
+            $item = Parse-CharacterLine $line
+            if (-not $item) { continue }
+            $character = New-Character -Archive $Archive -Name $item.name `
+                -Role $item.role -Gender $item.gender `
+                -Age $item.age -Build $item.build `
+                -Hair $item.hair -Wardrobe $item.wardrobe `
+                -Voice $item.voice
+            if (-not $character) { continue }
+            foreach ($alias in @($item.aliases)) {
+                $aliasText = ([string]$alias).Trim()
+                if (-not $aliasText) { continue }
+                $aliases = @($character.aliases | Where-Object { $_ })
+                if ($aliases -notcontains $aliasText) {
+                    $character.aliases = @($aliases + $aliasText)
+                }
+            }
+            $parsedAny = $true
+        }
+        if (-not $parsedAny) {
+            $json = $raw.Trim()
+            $json = $json -replace '^```(?:json)?\s*', '' -replace '\s*```$', ''
+            $start = $json.IndexOf('[')
+            $end = $json.LastIndexOf(']')
+            if ($start -ge 0 -and $end -gt $start) {
+                $json = $json.Substring($start, $end - $start + 1)
+                $items = @(ConvertFrom-Json $json)
+                foreach ($item in $items) {
+                    if (-not $item -or -not $item.name) { continue }
+                    $character = New-Character -Archive $Archive -Name ([string]$item.name) `
+                        -Role ([string]$item.role) -Gender ([string]$item.gender) `
+                        -Age ([string]$item.age) -Build ([string]$item.build) `
+                        -Hair ([string]$item.hair) -Wardrobe ([string]$item.wardrobe) `
+                        -Voice ([string]$item.voice)
+                    if (-not $character) { continue }
+                    foreach ($alias in @($item.aliases)) {
+                        $aliasText = ([string]$alias).Trim()
+                        if (-not $aliasText) { continue }
+                        $aliases = @($character.aliases | Where-Object { $_ })
+                        if ($aliases -notcontains $aliasText) {
+                            $character.aliases = @($aliases + $aliasText)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    catch {
+        [Console]::Error.WriteLine('[warn] 角色表模型失败，改用 CAST 名称：' + $_.Exception.Message)
+    }
+    foreach ($name in $cast) {
+        [void](New-Character $Archive ([string]$name))
+    }
 }
 
 function Get-AssetBody {
@@ -629,16 +1249,25 @@ function Get-AssetBody {
         return [string]$Asset.body
     }
     $kindText = switch ($Asset.kind) {
-        'CHAR' { 'character reference sheet' }
+        'CHAR' { 'full-body character identity reference sheet with front, three-quarter, side and back views plus a small detail strip' }
         'LOC' { 'empty location plate' }
         default { 'prop reference sheet' }
+    }
+    $characterLine = ''
+    if ($Asset.kind -eq 'CHAR') {
+        $character = Find-Character $script:Archive ([string]$Asset.en)
+        if ($character) {
+            $characterLine = 'Locked character sheet: ' + (Get-CharacterBible $script:Archive)
+        }
     }
     $prompt = @"
 Create one production-ready $kindText prompt body in English for AI short-drama continuity.
 Asset: $($Asset.en) ($($Asset.cn))
 Locked facts: $($Asset.facts)
 Style: $StyleValue
+$characterLine
 One flowing paragraph, 60-100 words, no headings, no lists, no labels, no placeholders. Include identity or fixed anchors, materials, light and exclusions.
+For a character: preserve the locked gender, age, build, hair and one default wardrobe exactly; neutral seamless background; no other people, no text, no watermark, no logo.
 "@
     try {
         $body = Invoke-ModelText -Role 'image' -Prompt $prompt -NumPredict 500 -Attempts 2
@@ -701,6 +1330,7 @@ function Get-Keyframe {
         $SceneAssets
     )
     $assetFacts = Get-AssetFactsText $SceneAssets
+    $characterBible = Get-CharacterBible $script:Archive
     $prompt = @"
 Create one frozen keyframe paragraph in English for a short-drama shot.
 Shot ID: $ShotId
@@ -709,7 +1339,9 @@ Scene:
 $SceneText
 Locked assets:
 $assetFacts
+$characterBible
 One instant only: framing, space geography, each on-screen person's position, facing, posture, gaze, hands and held objects, one static performance signal, light, no text, no before/after, no camera movement. 70-110 words, one paragraph, no labels or bullets.
+Use only the canonical character names and locked appearance above. Never change a character's gender, age, build, hair or default wardrobe in the keyframe.
 "@
     try {
         $frame = Invoke-ModelText -Role 'image' -Prompt $prompt -NumPredict 600 -Attempts 2
@@ -727,6 +1359,7 @@ function Parse-VideoResponse {
     param([string]$Raw)
     $description = ''
     $soundscape = ''
+    $music = ''
     $mode = ''
     foreach ($line in @($Raw -split "`r?`n")) {
         $value = $line.Trim()
@@ -742,7 +1375,8 @@ function Parse-VideoResponse {
             continue
         }
         if ($value -match '^(?:>\s*)?non_diegetic_music\s*:') {
-            $mode = ''
+            $mode = 'music'
+            $music = ($value -replace '^(?:>\s*)?non_diegetic_music\s*:\s*', '').Trim()
             continue
         }
         if ($mode -eq 'description') {
@@ -751,10 +1385,14 @@ function Parse-VideoResponse {
         elseif ($mode -eq 'soundscape') {
             $soundscape += ' ' + $value
         }
+        elseif ($mode -eq 'music') {
+            $music += ' ' + $value
+        }
     }
     return [pscustomobject]@{
         Description = ($description -replace '\s+', ' ').Trim()
         Soundscape = ($soundscape -replace '\s+', ' ').Trim()
+        Music = ($music -replace '\s+', ' ').Trim()
     }
 }
 
@@ -763,35 +1401,200 @@ function Get-VideoPrompt {
         [string]$SceneText,
         [string]$Keyframe,
         [string]$ShotId,
-        [string]$StyleValue
+        [string]$StyleValue,
+        $SceneAssets,
+        [int]$DurationSeconds
     )
     $dialogue = @(Get-SceneDialogue $SceneText)
     $dialogueText = if ($dialogue.Count -gt 0) { $dialogue -join "`n" } else { '(none)' }
+    $speakingKeys = @{}
+    foreach ($line in $dialogue) {
+        if ($line -notmatch '^(.+?):\s*(.+)$') { continue }
+        $speaker = $Matches[1].Trim()
+        $character = Find-Character $script:Archive $speaker
+        $key = if ($character -and $character.name) { Get-PersonKey $character.name } else { Get-PersonKey $speaker }
+        if ($key) { $speakingKeys[$key] = $true }
+    }
+    $assetFacts = Get-AssetFactsText $SceneAssets
+    $characterBible = Get-CharacterBible $script:Archive
     $prompt = @"
-Write one standalone MiniMax H3 text-to-video prompt for a single short-drama shot.
+Write one MiniMax H3 I2VA prompt for a single short-drama shot. The supplied keyframe is the first frame and is fully referenced at 0.00 seconds.
 Style: $StyleValue
 Shot ID: $ShotId
+Duration: $DurationSeconds seconds
 Keyframe: $Keyframe
 Scene:
 $SceneText
 Dialogue:
 $dialogueText
-Output exactly two lines:
-integrated_multimodal_description: [Shot 1] <80-120 English words with one simple action, camera movement and an end state; if dialogue exists quote it inside <d>[English] ...</d>; declare no subtitles or text overlays>
-overall_soundscape: <1-2 English sentences, ambience only, no dialogue>
+$characterBible
+Locked assets:
+$assetFacts
+Output exactly three lines in this exact order:
+integrated_multimodal_description: [Shot 1] <80-120 English words: style, first-frame anchor, one simple action with trigger/contact/landing, camera motion with amplitude and speed, end state. Use stable speaker IDs (S1), (S2) OUTSIDE the dialogue tag. Every spoken line must be written as "(S1) CANONICAL NAME says: <d>[English] exact line</d>" and the ID must match the character bible. Use ONLY the exact dialogue lines listed above: never add, remove, paraphrase or reassign a line, and never let a non-speaking character speak. Inside <d> put ONLY the language tag and the verbatim line: no speaker name, no square-bracket speaker label, no narration. Never repeat the same line outside <d>. Declare no subtitles or text overlays.>
+overall_soundscape: <1-4 English sentences, ambience and physical action sounds only, no dialogue and no music>
+non_diegetic_music: <1-3 English sentences describing audience-only score by instrumentation, tempo, rhythm and dynamics; use N/A when there is no non-diegetic music>
 "@
     try {
         $raw = Invoke-ModelText -Role 'video' -Prompt $prompt -NumPredict 700 -Attempts 2
         $parsed = Parse-VideoResponse $raw
     }
     catch {
-        $parsed = [pscustomobject]@{ Description = ''; Soundscape = '' }
+        $parsed = [pscustomobject]@{ Description = ''; Soundscape = ''; Music = '' }
     }
 
     $description = $parsed.Description
     $soundscape = $parsed.Soundscape
+    $music = $parsed.Music
     $description = $description -replace '\[Shot\s+\d+\]', '[Shot 1]'
     $description = [regex]::Replace($description, '<(?!d>|/d>)[^>]*>', '')
+    $description = [regex]::Replace($description, '<d>\s*\[([A-Za-z]+)\]\s*([A-Z][A-Z0-9 _-]{1,30})\s*:\s*', '<d>[$1] ')
+    $description = [regex]::Replace($description, '<d>\s*([A-Z][A-Z0-9 _-]{1,30})\s*:\s*', '<d>[English] ')
+    $description = [regex]::Replace($description, '<d>\s*\[([A-Z][A-Z0-9 _-]+)\]\s*', '<d>[English] ')
+    $description = [regex]::Replace($description, '<d>\s*(?!\[[A-Za-z]+\])', '<d>[English] ')
+    $description = [regex]::Replace(
+        $description,
+        '<d>\s*\[([A-Za-z]+)\]\s*(?:English|Chinese|Mandarin|Japanese|Korean|Spanish|French|German)\s+',
+        '<d>[$1] ',
+        [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+    )
+    $description = [regex]::Replace(
+        $description,
+        '<d>\s*(?:English|Chinese|Mandarin|Japanese|Korean|Spanish|French|German)\s+',
+        '<d>[English] ',
+        [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+    )
+    foreach ($character in @($script:Archive.characters)) {
+        if (-not $character) { continue }
+        $names = @($character.name) + @($character.aliases)
+        foreach ($name in $names) {
+            if (-not $name) { continue }
+            $escaped = [regex]::Escape([string]$name)
+            $description = [regex]::Replace(
+                $description,
+                '<d>\s*\[([A-Za-z]+)\]\s*' + $escaped + '\s*:\s*',
+                '<d>[$1] ',
+                [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+            )
+        }
+    }
+    $description = [regex]::Replace($description, '\(S\d+[A-Za-z][^)]*\)', '')
+    $description = [regex]::Replace($description, '\(S\d+[A-Za-z]+\b', '')
+    $description = [regex]::Replace($description, '\((S\d+)\s+[A-Za-z][^)]*\)', '($1)')
+    $existingKeys = @()
+    foreach ($tag in [regex]::Matches($description, '<d>([\s\S]*?)</d>')) {
+        $tagText = $tag.Groups[1].Value -replace '^\[[^\]]+\]\s*', ''
+        $existingKeys += Get-DialogueKey $tagText
+    }
+    $speakerIdByPerson = Get-CharacterSpeakerIdMap $script:Archive
+    $usedIds = @()
+    foreach ($idMatch in [regex]::Matches($description, '\(S(\d+)\)')) {
+        $usedIds += [int]$idMatch.Groups[1].Value
+    }
+    $globalMax = 0
+    foreach ($value in @($speakerIdByPerson.Values)) {
+        if ($value -match '^S(\d+)$') {
+            $globalMax = [Math]::Max($globalMax, [int]$Matches[1])
+        }
+    }
+    $usedMax = if ($usedIds.Count -gt 0) {
+        ([int](($usedIds | Measure-Object -Maximum).Maximum)) + 1
+    }
+    else {
+        1
+    }
+    $nextSpeakerId = [Math]::Max($globalMax + 1, $usedMax)
+    foreach ($character in @($script:Archive.characters)) {
+        if (-not $character) { continue }
+        $personKey = Get-PersonKey $character.name
+        if (-not $speakerIdByPerson.ContainsKey($personKey)) { continue }
+        if (-not $speakingKeys.ContainsKey($personKey)) {
+            foreach ($name in @($character.name) + @($character.aliases)) {
+                if (-not $name) { continue }
+                $escapedName = [regex]::Escape([string]$name)
+                $description = [regex]::Replace(
+                    $description,
+                    '\(S\d+\)(\s*)' + $escapedName + '(?![A-Za-z0-9])',
+                    '$1' + [string]$character.name,
+                    [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+                )
+                $description = [regex]::Replace(
+                    $description,
+                    '(?<![A-Za-z0-9])' + $escapedName + '(\s*)\(S\d+\)',
+                    [string]$character.name + '$1',
+                    [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+                )
+            }
+            continue
+        }
+        $sid = '(' + [string]$speakerIdByPerson[$personKey] + ')'
+        foreach ($name in @($character.name) + @($character.aliases)) {
+            if (-not $name) { continue }
+            $pattern = '\(S\d+\)(\s*)' + [regex]::Escape([string]$name) + '(?![A-Za-z0-9])'
+            $description = [regex]::Replace(
+                $description,
+                $pattern,
+                $sid + '$1' + [string]$character.name,
+                [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+            )
+            $patternBefore = '(?<![A-Za-z0-9])' + [regex]::Escape([string]$name) + '(\s*)\(S\d+\)'
+            $description = [regex]::Replace(
+                $description,
+                $patternBefore,
+                [string]$character.name + '$1' + $sid,
+                [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+            )
+        }
+    }
+    foreach ($line in $dialogue) {
+        if ($line -notmatch '^(.+?):\s*(.+)$') { continue }
+        $speaker = $Matches[1].Trim()
+        $text = $Matches[2].Trim()
+        $key = Get-DialogueKey $text
+        if (-not $key -or $existingKeys -contains $key) { continue }
+        foreach ($pattern in @('"' + [regex]::Escape($text) + '"', '“' + [regex]::Escape($text) + '”')) {
+            $description = [regex]::Replace(
+                $description,
+                $pattern,
+                ' ',
+                [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+            )
+        }
+        $character = Find-Character $script:Archive $speaker
+        $canonicalName = if ($character -and $character.name) { [string]$character.name } else { $speaker }
+        $personKey = Get-PersonKey $canonicalName
+        if (-not $speakerIdByPerson.ContainsKey($personKey)) {
+            $speakerIdByPerson[$personKey] = 'S' + $nextSpeakerId
+            $nextSpeakerId++
+        }
+        $sid = '(' + [string]$speakerIdByPerson[$personKey] + ')'
+        $aliases = @()
+        if ($character) { $aliases = @($character.aliases) }
+        foreach ($name in @($canonicalName) + @($aliases)) {
+            if (-not $name) { continue }
+            $pattern = '\(S\d+\)(\s*)' + [regex]::Escape([string]$name) + '(?![A-Za-z0-9])'
+            $description = [regex]::Replace(
+                $description,
+                $pattern,
+                $sid + '$1' + $canonicalName,
+                [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+            )
+            $patternBefore = '(?<![A-Za-z0-9])' + [regex]::Escape([string]$name) + '(\s*)\(S\d+\)'
+            $description = [regex]::Replace(
+                $description,
+                $patternBefore,
+                $canonicalName + '$1' + $sid,
+                [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+            )
+        }
+        $description += ' ' + $sid + ' ' + $canonicalName + ' says: <d>[English] ' + $text + '</d>.'
+        $existingKeys += $key
+    }
+    $description = [regex]::Replace($description, '<d>\s*\[([A-Za-z]+)\]\s*([A-Z][A-Za-z0-9 _-]{1,30})\s*:\s*', '<d>[$1] ')
+    $description = [regex]::Replace($description, '(?<!\()\bS(\d+)\b(?!\))', '(S$1)')
+    if ($description -match '<d>' -and $description -notmatch '\(S\d+\)') {
+        $description = $description -replace '<d>', '(S1) says: <d>'
+    }
     if (-not $description -or $description -match '[\u4e00-\u9fa5]') {
         $plainScene = ($SceneText -replace '\[|\]', ' ' -replace '\s+', ' ').Trim()
         $description = '[Shot 1] Live-action ' + $StyleValue + ' short-drama shot. The camera holds on ' +
@@ -804,9 +1607,13 @@ overall_soundscape: <1-2 English sentences, ambience only, no dialogue>
     if (-not $soundscape -or $soundscape -match '[\u4e00-\u9fa5]') {
         $soundscape = 'Close room tone and distant street ambience; no dialogue and no music.'
     }
+    if (-not $music -or $music -match '[\u4e00-\u9fa5]') {
+        $music = 'N/A'
+    }
     return [pscustomobject]@{
         Description = ($description -replace '\s+', ' ').Trim()
         Soundscape = ($soundscape -replace '\s+', ' ').Trim()
+        Music = ($music -replace '\s+', ' ').Trim()
     }
 }
 
@@ -818,12 +1625,15 @@ function Get-Wrap {
         [string]$EpisodeId
     )
     $lastScenes = @($ScriptText -split '(?m)(?=^##\s+EP\d+-SC\d+)' | Where-Object { $_ -match '^##\s+EP\d+-SC\d+' } | Select-Object -Last 2)
+    $characterBible = Get-CharacterBible $script:Archive
     $prompt = @"
 You are closing one episode of a short-drama series. Read the actual generated episode and update the series bible.
 Episode: $EpisodeId
 State before this episode: $StateBefore
 Plan hook: $($Plan.hook)
 Plan ending state: $($Plan.state)
+Canonical characters (use the correct names and pronouns):
+$characterBible
 Actual last two scenes:
 $($lastScenes -join "`n`n")
 Full script:
@@ -902,13 +1712,17 @@ $bible
 Output exactly:
 TITLE: <3-5 English words>
 $beatTemplate
-CAST: <characters who must appear, comma separated>
+CAST: <2-4 concrete personal names who must appear, comma separated; never use role labels such as LEAD, CLERK, MANAGER, RIDER, WITNESS>
 LOCATIONS: <places, comma separated>
 PROPS: <objects that must stay consistent, comma separated>
 HOOK: <unresolved question at the end>
 STATE: <concrete ending situation the next episode continues from>
 "@
     $raw = Invoke-ModelText -Role 'story' -Prompt $prompt -NumPredict 500 -Attempts 2
+    if ($env:SHORTDRAMA_DEBUG) {
+        [Console]::Error.WriteLine('[debug] plan raw:')
+        [Console]::Error.WriteLine($raw)
+    }
     $title = ''
     if ($raw -match '(?m)^\s*TITLE\s*:\s*(.+)$') { $title = $Matches[1].Trim().Trim('"', "'") }
     $beats = @(
@@ -926,14 +1740,64 @@ STATE: <concrete ending situation the next episode continues from>
         }
         return ''
     }
+    $castValue = (& $field 'CAST')
+    $castNames = @(Get-ConcreteCastNames -Text $castValue)
+    $castRaw = ''
+    if ($castNames.Count -eq 0) {
+        $castPrompt = @"
+This is a CASTING task, not a scene. Do not write beats, dialogue, action or scene headings.
+List the 2-4 concrete personal names who must appear in this short-drama episode. Never use role labels such as LEAD, CLERK, MANAGER, RIDER or WITNESS, and never write "The Manager" or "The Clerk": invent a full personal name instead.
+Premise: $script:PremiseValue
+Episode beats:
+$($beats -join "`n")
+Output exactly one line and nothing else:
+CAST: Kenji Tanaka, Victor Hale
+"@
+        try {
+            $castRaw = Invoke-ModelText -Role 'story' -Prompt $castPrompt -NumPredict 80 -Attempts 2
+            if ($env:SHORTDRAMA_DEBUG) {
+                [Console]::Error.WriteLine('[debug] cast raw:')
+                [Console]::Error.WriteLine($castRaw)
+            }
+            if ($castRaw -match '(?m)^\s*CAST\s*:\s*(.+)$') {
+                $castValue = $Matches[1].Trim()
+                $castNames = @(Get-ConcreteCastNames -Text $castValue)
+            }
+        }
+        catch {
+            $castValue = ''
+            $castNames = @()
+        }
+    }
+    if ($castNames.Count -eq 0) {
+        $fallbackNames = @(Get-CastNamesFromText ($raw + "`n" + $castRaw))
+        if ($fallbackNames.Count -gt 0) {
+            $castNames = @($fallbackNames)
+            [Console]::Error.WriteLine('[warn] 模型没有按格式返回 CAST，已从规划文本提取具体人名：' + ($castNames -join ', '))
+        }
+    }
+    if ($castNames.Count -eq 0) {
+        throw '规划失败：模型没有返回具体人名（CAST 不能是 LEAD/CLERK 等职能标签）'
+    }
+    $castValue = $castNames -join ', '
     return [ordered]@{
         title = $title
         beats = @($beats | Select-Object -First $SceneCount)
-        cast = (& $field 'CAST')
+        cast = [string]$castValue
         locations = (& $field 'LOCATIONS')
         props = (& $field 'PROPS')
         hook = (& $field 'HOOK')
         state = (& $field 'STATE')
+    }
+}
+
+function Update-CharactersAfterEpisode {
+    param([string]$EpisodeId, [string]$ScriptText)
+    foreach ($speaker in @(Get-SceneSpeakers $ScriptText)) {
+        $character = Find-Character $script:Archive $speaker
+        if (-not $character) { continue }
+        if (-not $character.firstEp) { $character.firstEp = $EpisodeId }
+        $character.lastEp = $EpisodeId
     }
 }
 
@@ -998,6 +1862,30 @@ function Write-Archive {
     $lines += '- 单镜时长：' + [string]$script:Archive.shotSeconds + ' 秒'
     $lines += '- 当前状态：' + [string]$script:Archive.state
     $lines += '- 未回收钩子：' + ((@($script:Archive.hooks) -join '；') -replace '^$', '无')
+    $lines += ''
+    $lines += '## 角色'
+    $characters = @(@($script:Archive.characters) | Where-Object { $_ -and $_.name })
+    if ($characters.Count -eq 0) {
+        $lines += '- 暂无'
+    }
+    else {
+        foreach ($character in $characters) {
+            $bits = @()
+            if ($character.gender) { $bits += '性别：' + [string]$character.gender }
+            if ($character.age) { $bits += '年龄：' + [string]$character.age }
+            if ($character.build) { $bits += '体型：' + [string]$character.build }
+            if ($character.hair) { $bits += '发型：' + [string]$character.hair }
+            if ($character.wardrobe) { $bits += '默认造型：' + [string]$character.wardrobe }
+            if ($character.voice) { $bits += '音色：' + [string]$character.voice }
+            if ($character.assetId) { $bits += '形象锚点：`' + [string]$character.assetId + '`' }
+            $aliases = @($character.aliases | Where-Object { $_ })
+            if ($aliases.Count -gt 0) { $bits += '别名：' + ($aliases -join '、') }
+            $lines += '- **' + [string]$character.name + '**（' + [string]$character.id + '）'
+            if ($bits.Count -gt 0) {
+                $lines += '  - ' + ($bits -join '；')
+            }
+        }
+    }
     $lines += ''
     $lines += '## 资产'
     $assets = @(@($script:Archive.assets) | Where-Object { $_ -and $_.id })
@@ -1078,16 +1966,31 @@ function Invoke-Episode {
     if (-not $plan.title) {
         $plan.title = 'Episode ' + (Get-EpisodeNumber $EpisodeId)
     }
+    [void](Sync-CharactersFromCast -Archive $script:Archive -CastText ([string]$plan.cast))
+    Get-CharacterSheet -Archive $script:Archive -Plan $plan -StateBefore $stateBefore -EpisodeId $EpisodeId
+    $canonicalCharacters = @(@($script:Archive.characters) | Where-Object { $_ -and $_.name })
+    $castNames = @($canonicalCharacters | ForEach-Object { [string]$_.name } | Select-Object -Unique)
+    if ($castNames.Count -eq 0) {
+        throw ('角色表为空：' + $EpisodeId + ' 没有可用角色名，拒绝生成。')
+    }
+    $castLine = $castNames -join ', '
+    $characterBible = Get-CharacterBible $script:Archive
+    $dialogueBudget = [Math]::Max(4, [int][Math]::Floor($ShotSecondsValue * 2.2))
 
     [Console]::WriteLine('===== ' + $EpisodeId)
     [Console]::WriteLine('[ep] 生成 ' + $EpisodeId + '：' + $plan.title)
     [Console]::WriteLine('[ep] 前情：' + $stateBefore)
+    [Console]::WriteLine('[cast] ' + $castLine)
 
-    $locations = @(Get-PlanLocations $plan.locations)
+    $locations = @(
+        Get-PlanLocations $plan.locations |
+            ForEach-Object { Get-SceneToken $_ '' } |
+            Where-Object { $_ } |
+            Select-Object -Unique
+    )
     $scenes = @()
     for ($sceneIndex = 1; $sceneIndex -le $SceneCountValue; $sceneIndex++) {
         $location = if ($locations.Count -gt 0) { $locations[($sceneIndex - 1) % $locations.Count] } else { 'STREET' }
-        $location = Get-SceneToken $location 'STREET'
         $timeOfDay = Get-TimeToken $sceneIndex
         $previousTail = ''
         if ($scenes.Count -gt 0) {
@@ -1095,12 +1998,31 @@ function Invoke-Episode {
         }
         $bible = Get-BibleText $script:Archive $stateBefore
         $styleLine = if ($script:StyleValue) { 'Style: ' + $script:StyleValue + '.' } else { '' }
-        $prompt = @"
+        $scene = ''
+        $lastDialogue = 0
+        $lastBodyLines = 0
+        $unknownSpeakers = @()
+        for ($attempt = 1; $attempt -le 3; $attempt++) {
+            $correction = ''
+            if ($attempt -gt 1) {
+                $correction = "`nCORRECTION: The previous attempt had $lastDialogue dialogue words; the hard budget is $dialogueBudget. Rewrite the entire scene with less dialogue. Use only these speakers, spelled exactly: $castLine. Do not introduce a new speaker."
+                if ($unknownSpeakers.Count -gt 0) {
+                    $correction += ' Unknown speakers in the previous attempt: ' + ($unknownSpeakers -join ', ') + '.'
+                }
+                if ($lastBodyLines -lt 3) {
+                    $correction += ' The previous attempt had only ' + $lastBodyLines + ' body lines; write at least 3 concrete action/dialogue lines, not a summary.'
+                }
+            }
+            $prompt = @"
 Write scene $sceneIndex of $SceneCountValue for episode $EpisodeId of a continuing short-drama series. Work in English.
 $styleLine
 Premise: $script:PremiseValue
 Series bible:
 $bible
+Canonical characters (use these exact names; never change gender, age or default wardrobe):
+$characterBible
+Allowed dialogue speakers (exact spelling): $castLine
+Dialogue budget for this scene: at most $dialogueBudget words total. Count English words and Chinese characters; this is a hard limit.
 Beat to show: $($plan.beats[$sceneIndex - 1])
 Suggested location: $location
 Suggested time: $timeOfDay
@@ -1108,15 +2030,31 @@ Previous scene tail:
 $previousTail
 Start with exactly one scene heading in the form:
 ## $EpisodeId-SC$($sceneIndex.ToString('000')) INT · $location · $timeOfDay
-Then write 3-6 lines. Wrap every action line in [ ]. Dialogue is "SPEAKER (optional hint): line" under 15 words and must use a concrete named character, never NAME or CONCRETE_NAME. Respect the beat, never restart the story, and end on a changed situation.
+Then write 3-6 lines. Wrap every action line in [ ]. Dialogue is "SPEAKER (optional hint): line" and SPEAKER must be one of the allowed speakers above, never NAME or CONCRETE_NAME. Keep the whole scene's dialogue within the budget. Respect the beat, never restart the story, and end on a changed situation.
+$correction
 "@
-        try {
-            $rawScene = Invoke-ModelText -Role 'story' -Prompt $prompt -NumPredict 650 -Attempts 3
+            try {
+                $rawScene = Invoke-ModelText -Role 'story' -Prompt $prompt -NumPredict 650 -Attempts 3
+            }
+            catch {
+                throw ('第 ' + $sceneIndex + ' 场生成失败：' + $_.Exception.Message)
+            }
+            $scene = Normalize-Scene -Raw $rawScene -EpisodeId $EpisodeId -SceneNumber $sceneIndex -Location $location -TimeOfDay $timeOfDay
+            $scene = Normalize-SceneSpeakers -SceneText $scene -Archive $script:Archive
+            $lastDialogue = Get-DialogueWordCount $scene
+            $lastBodyLines = Get-SceneBodyLineCount $scene
+            $unknownSpeakers = @(
+                Get-SceneSpeakers $scene |
+                    Where-Object { -not (Find-Character $script:Archive $_) }
+            )
+            if ($lastDialogue -le $dialogueBudget -and $unknownSpeakers.Count -eq 0 -and $lastBodyLines -ge 3) {
+                break
+            }
+            [Console]::Error.WriteLine(
+                '[retry] ' + $EpisodeId + '-SC' + $sceneIndex.ToString('000') +
+                ' 对白 ' + $lastDialogue + '/' + $dialogueBudget + ' 词，正文 ' + $lastBodyLines + ' 行，未登记说话人 ' + $unknownSpeakers.Count + ' 个'
+            )
         }
-        catch {
-            throw ('第 ' + $sceneIndex + ' 场生成失败：' + $_.Exception.Message)
-        }
-        $scene = Normalize-Scene -Raw $rawScene -EpisodeId $EpisodeId -SceneNumber $sceneIndex -Location $location -TimeOfDay $timeOfDay
         $scenes += $scene
         [Console]::WriteLine('[scene] ' + $EpisodeId + '-SC' + $sceneIndex.ToString('000') + ' 完成')
     }
@@ -1127,10 +2065,11 @@ Then write 3-6 lines. Wrap every action line in [ ]. Dialogue is "SPEAKER (optio
     foreach ($entry in $entries) {
         [void](New-Asset -Archive $script:Archive -Kind $entry.kind -Cn $entry.cn -En $entry.en -Facts $entry.facts)
     }
-    foreach ($cast in @(Get-PlanLocations $plan.cast)) {
-        [void](New-Asset -Archive $script:Archive -Kind 'CHAR' -Cn $cast -En $cast -Facts 'Permanent identity anchor, consistent face, build, hair and one outfit; keep the same person across every shot.')
+    foreach ($character in @($script:Archive.characters)) {
+        if (-not $character -or -not $character.name) { continue }
+        [void](New-Asset -Archive $script:Archive -Kind 'CHAR' -Cn ([string]$character.name) -En ([string]$character.name) -Facts 'Permanent identity anchor, consistent face, build, hair and one outfit; keep the same person across every shot.')
     }
-    foreach ($location in @(Get-PlanLocations $plan.locations)) {
+    foreach ($location in @($locations)) {
         [void](New-Asset -Archive $script:Archive -Kind 'LOC' -Cn $location -En $location -Facts 'Empty location plate with fixed spatial anchors, consistent architecture, materials and relative positions.')
     }
     $planProps = @(Get-PlanLocations $plan.props)
@@ -1149,6 +2088,7 @@ Then write 3-6 lines. Wrap every action line in [ ]. Dialogue is "SPEAKER (optio
         $assetIds += $asset.id
         $body = Get-AssetBody -Asset $asset -StyleValue $script:StyleValue
         $imageLines += '### ' + $asset.id + ' · ' + [string]$asset.en
+        $imageLines += '- 参考：无外部参考（先生成本图，后续镜头以它为身份/地理/尺度锚点）'
         $imageLines += $body
         $imageLines += ''
     }
@@ -1163,6 +2103,17 @@ Then write 3-6 lines. Wrap every action line in [ ]. Dialogue is "SPEAKER (optio
         $frame = Get-Keyframe -SceneText $scene -ShotId $shotId -StyleValue $script:StyleValue -SceneAssets $sceneAssets
         $keyframes[$shotId] = $frame
         $imageLines += '### ' + $shotId
+        $refParts = @()
+        foreach ($asset in $sceneAssets) {
+            $purpose = switch ($asset.kind) {
+                'CHAR' { '身份' }
+                'LOC' { '地理' }
+                default { '尺度' }
+            }
+            $refParts += ([string]$asset.id + '（' + $purpose + '）')
+        }
+        $refText = if ($refParts.Count -gt 0) { $refParts -join '；' } else { '无外部参考' }
+        $imageLines += '- 参考：' + $refText
         $imageLines += $frame
         $imageLines += ''
     }
@@ -1174,13 +2125,27 @@ Then write 3-6 lines. Wrap every action line in [ ]. Dialogue is "SPEAKER (optio
         $scene = $scenes[$sceneIndex - 1]
         $shotId = 'SHOT-' + $EpisodeId + '-SC' + $sceneIndex.ToString('000')
         $motionId = 'MOTION-' + $EpisodeId + '-SC' + $sceneIndex.ToString('000')
-        $video = Get-VideoPrompt -SceneText $scene -Keyframe $keyframes[$shotId] -ShotId $shotId -StyleValue $script:StyleValue
+        $sceneAssets = @(Get-SceneAssets -SceneText $scene -Archive $script:Archive)
+        $video = Get-VideoPrompt -SceneText $scene -Keyframe $keyframes[$shotId] -ShotId $shotId -StyleValue $script:StyleValue -SceneAssets $sceneAssets -DurationSeconds $ShotSecondsValue
+        $characterAssets = @(
+            $sceneAssets |
+                Where-Object { $_.kind -eq 'CHAR' } |
+                ForEach-Object { [string]$_.id }
+        )
         $videoLines += '## ' + $motionId
         $videoLines += '- 时长：' + $ShotSecondsValue + 's'
         $videoLines += '- 视觉依据：' + $shotId
-        $videoLines += '- 输入参考图：无（文生视频）'
+        $videoLines += '- 模式：I2VA（首帧）'
+        $videoLines += '- 输入参考图：' + $shotId + '（首帧，见 图片提示词.md）'
+        $videoLines += '- 角色：' + $(if ($characterAssets.Count -gt 0) { $characterAssets -join '、' } else { '无' })
+        $videoLines += ''
+        $videoLines += 'For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.'
+        $videoLines += ''
         $videoLines += 'integrated_multimodal_description: ' + $video.Description
+        $videoLines += ''
         $videoLines += 'overall_soundscape: ' + $video.Soundscape
+        $videoLines += ''
+        $videoLines += 'non_diegetic_music: ' + $video.Music
         $videoLines += ''
     }
 
@@ -1192,11 +2157,18 @@ Then write 3-6 lines. Wrap every action line in [ ]. Dialogue is "SPEAKER (optio
     Write-Utf8 (Join-Path $stage '视频提示词.md') (($videoLines -join "`n") + "`n")
 
     [Console]::WriteLine('[validate] 校验 ' + $EpisodeId)
+    $archiveSnapshot = Join-Path $script:TempRoot ($EpisodeId + '-archive.json')
+    Write-Utf8 $archiveSnapshot (($script:Archive | ConvertTo-Json -Depth 20) + "`n")
     try {
-        Invoke-Validator -StageDir $stage -EpSecondsValue $EpSecondsValue -ShotSecondsValue $ShotSecondsValue -SceneCountValue $SceneCountValue | Out-Null
+        Invoke-Validator -StageDir $stage -EpSecondsValue $EpSecondsValue -ShotSecondsValue $ShotSecondsValue -SceneCountValue $SceneCountValue -ArchiveFile $archiveSnapshot | Out-Null
     }
     catch {
-        Remove-StagingSafe $stage
+        if ($env:SHORTDRAMA_DEBUG) {
+            [Console]::Error.WriteLine('[debug] 校验失败，保留 staging：' + $stage)
+        }
+        else {
+            Remove-StagingSafe $stage
+        }
         throw ('校验未通过，未发布 ' + $EpisodeId + '：' + $_.Exception.Message)
     }
 
@@ -1212,6 +2184,7 @@ Then write 3-6 lines. Wrap every action line in [ ]. Dialogue is "SPEAKER (optio
     }
     Publish-Episode -StageDir $stage -EpisodeId $EpisodeId -Manifest $manifest
 
+    Update-CharactersAfterEpisode -EpisodeId $EpisodeId -ScriptText $scriptText
     Update-ArchiveAfterEpisode -EpisodeId $EpisodeId -Title $plan.title -Summary $wrap.Summary -StateBefore $stateBefore -StateAfter $wrap.State -Hook $wrap.Hook -SceneCount $SceneCountValue -ShotSecondsValue $ShotSecondsValue -AssetIds $assetIds
     Write-Archive
     [Console]::WriteLine('[done] ' + $EpisodeId + ' 完成')
@@ -1326,6 +2299,7 @@ try {
             initialState = 'Series start.'
             state = 'Series start.'
             hooks = @()
+            characters = @()
             assets = @()
             episodes = @()
             updatedAt = (Get-Date).ToString('o')
@@ -1337,11 +2311,30 @@ try {
         if (-not $script:Archive.initialState) { $script:Archive.initialState = 'Series start.' }
         if (-not $script:Archive.state) { $script:Archive.state = $script:Archive.initialState }
         if (-not $script:Archive.hooks) { $script:Archive.hooks = @() }
+        if (-not $script:Archive.characters) { $script:Archive.characters = @() }
         if (-not $script:Archive.assets) { $script:Archive.assets = @() }
         if (-not $script:Archive.episodes) { $script:Archive.episodes = @() }
         if ($Premise.Trim() -and $script:Archive.premise -ne $Premise.Trim()) {
             [Console]::Error.WriteLine('[warn] 系列梗概已更新，后续集将使用新梗概')
             $script:Archive.premise = $Premise.Trim()
+        }
+    }
+    if (@($script:Archive.characters).Count -eq 0 -and @($script:Archive.assets).Count -gt 0) {
+        foreach ($asset in @($script:Archive.assets)) {
+            if (-not $asset -or $asset.kind -ne 'CHAR') { continue }
+            $name = if ($asset.en) { [string]$asset.en } else { [string]$asset.cn }
+            if (-not $name) { continue }
+            $character = New-Character $script:Archive $name
+            if ($character -and -not $character.assetId) {
+                $character.assetId = [string]$asset.id
+            }
+            if ($character -and $asset.aliases) {
+                foreach ($alias in @($asset.aliases)) {
+                    if ($alias -and -not (@($character.aliases) -contains [string]$alias)) {
+                        $character.aliases = @(@($character.aliases) + [string]$alias)
+                    }
+                }
+            }
         }
     }
     $script:Archive.style = $styleValue
@@ -1381,7 +2374,7 @@ try {
 catch {
     $message = $_.Exception.Message
     [Console]::Error.WriteLine('[fatal] ' + $message)
-    if ($script:SeriesDir) {
+    if ($script:SeriesDir -and -not $env:SHORTDRAMA_DEBUG) {
         $stagingRoot = Join-Path $script:SeriesDir '.staging'
         if (Test-Path -LiteralPath $stagingRoot) {
             Get-ChildItem -LiteralPath $stagingRoot -Directory -ErrorAction SilentlyContinue |
