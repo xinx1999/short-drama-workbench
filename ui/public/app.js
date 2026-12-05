@@ -13,6 +13,7 @@ const state = {
   episodeLoading: new Set(),
   episodeLoadErrors: {},
   incomplete: [],
+  incompleteEpisodes: [],
   selectedEp: '',
   tab: 'script',
   chat: [],
@@ -37,10 +38,18 @@ const state = {
   settingsProject: '',
   libraryOpener: null,
   settingsOpener: null,
+  seriesOpen: false,
+  seriesActiveIndex: -1,
+  seriesMatches: [],
+  plan: null,
+  planBusy: false,
+  planApplying: false,
+  planOpener: null,
 };
 
 const OUTPUT_FILES = {
   script: '剧本.md',
+  assets: '角色资产.md',
   image: '图片提示词.md',
   video: '视频提示词.md',
   validation: '校验报告.md',
@@ -49,6 +58,7 @@ const OUTPUT_FILES = {
 
 const OUTPUT_LABELS = {
   script: '剧本',
+  assets: '角色 / 资产',
   image: '图片提示词',
   video: '视频提示词',
   validation: '校验报告',
@@ -57,6 +67,7 @@ const OUTPUT_LABELS = {
 
 const CANONICAL_OUTPUT_LANG = {
   script: 'EN',
+  assets: 'ZH',
   image: 'EN',
   video: 'EN',
   validation: 'ZH',
@@ -65,9 +76,17 @@ const CANONICAL_OUTPUT_LANG = {
 
 const EPISODE_TABS = [
   { id: 'script', label: '剧本' },
+  { id: 'assets', label: '角色 / 资产' },
   { id: 'image', label: '图片提示词' },
   { id: 'video', label: '视频提示词' },
   { id: 'validation', label: '校验报告' },
+];
+
+const STAGE_STEPS = [
+  { id: 'script', number: '1', label: '剧本', action: '生成剧本' },
+  { id: 'assets', number: '2', label: '角色 / 资产', action: '生成角色 / 资产' },
+  { id: 'image', number: '3', label: '图片提示词', action: '生成图片提示词' },
+  { id: 'video', number: '4', label: '视频提示词', action: '生成视频提示词' },
 ];
 
 const EDITABLE_FILES = new Set([
@@ -79,6 +98,7 @@ const EDITABLE_FILES = new Set([
 
 let chatSending = false;
 let chatRequestId = 0;
+let pendingChat = null;
 let premiseLang = localStorage.getItem('premiseLang') === 'EN' ? 'EN' : 'ZH';
 let premisePair = { ZH: '', EN: '' };
 let modelConfig = null;
@@ -565,8 +585,8 @@ async function init() {
       $('#projectInput').value = target;
       await loadState(target);
     } else {
+      await loadDraftChat();
       renderEpisodes();
-      renderChat();
       renderOutput();
       updateButtons();
     }
@@ -599,16 +619,157 @@ function fillSelects() {
   $('#shotSeconds').value = state.config.defaults.shotSeconds;
 }
 
-function renderProjectOptions() {
-  const seriesList = $('#seriesList');
-  if (!seriesList || !state.config) return;
-  seriesList.innerHTML = '';
-  for (const p of state.config.projects || []) {
-    const opt = document.createElement('option');
-    opt.value = p;
-    opt.textContent = p;
-    seriesList.appendChild(opt);
+function seriesOptions(query) {
+  if (!state.config) return [];
+  const source = Array.isArray(state.config.series) && state.config.series.length
+    ? state.config.series
+    : (state.config.projects || []).map((name) => ({ name }));
+  const needle = String(query || '').trim().toLowerCase();
+  return source.filter(
+    (item) => item && item.name && (!needle || String(item.name).toLowerCase().includes(needle))
+  );
+}
+
+function seriesOptionMeta(item) {
+  const complete = Math.max(0, Number(item.episodeCount || 0) - Number(item.incompleteCount || 0));
+  const incomplete = Math.max(0, Number(item.incompleteCount || 0));
+  const queued = Number(item.queued || 0);
+  const bits = [];
+  if (item.name === state.project) bits.push('当前');
+  if (item.running) bits.push('生成中');
+  else if (queued > 0) bits.push('排队 ' + queued);
+  if (!complete && !incomplete) bits.push('空系列');
+  else {
+    if (complete) bits.push(complete + ' 集');
+    if (incomplete) bits.push('未完成 ' + incomplete);
   }
+  if (Number(item.pendingPlannedCount) > 0) bits.push('待生成 ' + Number(item.pendingPlannedCount) + ' 集');
+  if (item.style) bits.push(item.style);
+  return bits.join(' · ');
+}
+
+function renderSeriesDropdown(query) {
+  const dropdown = $('#seriesDropdown');
+  if (!dropdown) return;
+  const items = seriesOptions(query);
+  state.seriesMatches = items;
+  state.seriesActiveIndex = -1;
+  dropdown.innerHTML = '';
+  if (!items.length) {
+    const empty = document.createElement('div');
+    empty.className = 'series-dropdown-empty';
+    empty.textContent = String(query || '').trim() ? '没有匹配的系列' : '还没有系列';
+    const hint = document.createElement('span');
+    hint.textContent = '直接输入名称后回车即可新建';
+    empty.appendChild(hint);
+    dropdown.appendChild(empty);
+    return;
+  }
+  items.forEach((item, index) => {
+    const option = document.createElement('div');
+    option.id = 'series-option-' + index;
+    option.className = 'series-option' + (item.name === state.project ? ' current' : '');
+    option.dataset.value = item.name;
+    option.tabIndex = -1;
+    option.setAttribute('role', 'option');
+    option.setAttribute('aria-selected', item.name === state.project ? 'true' : 'false');
+    const name = document.createElement('span');
+    name.className = 'series-option-name';
+    name.textContent = item.name;
+    const meta = document.createElement('span');
+    meta.className = 'series-option-meta';
+    meta.textContent = seriesOptionMeta(item);
+    option.appendChild(name);
+    option.appendChild(meta);
+    option.addEventListener('mousedown', (event) => event.preventDefault());
+    option.addEventListener('click', () => selectSeriesFromDropdown(item.name));
+    dropdown.appendChild(option);
+  });
+  const hint = document.createElement('div');
+  hint.className = 'series-dropdown-hint';
+  hint.textContent = '输入新名称后回车，可新建系列';
+  dropdown.appendChild(hint);
+}
+
+function openSeriesDropdown(query) {
+  const input = $('#projectInput');
+  const dropdown = $('#seriesDropdown');
+  const combo = input && input.closest('.series-combo');
+  if (!input || !dropdown || !combo || input.disabled) return;
+  renderSeriesDropdown(query == null ? '' : query);
+  dropdown.hidden = false;
+  combo.classList.add('open');
+  state.seriesOpen = true;
+  input.setAttribute('aria-expanded', 'true');
+}
+
+function closeSeriesDropdown() {
+  const input = $('#projectInput');
+  const dropdown = $('#seriesDropdown');
+  const combo = input && input.closest('.series-combo');
+  if (dropdown) dropdown.hidden = true;
+  if (combo) combo.classList.remove('open');
+  if (input) {
+    input.setAttribute('aria-expanded', 'false');
+    input.removeAttribute('aria-activedescendant');
+  }
+  state.seriesOpen = false;
+  state.seriesActiveIndex = -1;
+}
+
+function selectSeriesFromDropdown(name) {
+  const input = $('#projectInput');
+  if (!input || !name) return;
+  closeSeriesDropdown();
+  if (input.value === name) {
+    updateButtons();
+    return;
+  }
+  input.value = name;
+  input.dispatchEvent(new Event('change', { bubbles: true }));
+}
+
+function moveSeriesActive(delta) {
+  const options = Array.from(document.querySelectorAll('#seriesDropdown .series-option'));
+  if (!options.length) return;
+  let index = state.seriesActiveIndex;
+  if (index < 0) index = delta > 0 ? 0 : options.length - 1;
+  else index = (index + delta + options.length) % options.length;
+  state.seriesActiveIndex = index;
+  options.forEach((option, optionIndex) => option.classList.toggle('active', optionIndex === index));
+  options[index].scrollIntoView({ block: 'nearest' });
+  $('#projectInput').setAttribute('aria-activedescendant', options[index].id);
+}
+
+function handleProjectKeydown(event) {
+  const input = $('#projectInput');
+  if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    event.preventDefault();
+    if (!state.seriesOpen) openSeriesDropdown('');
+    moveSeriesActive(event.key === 'ArrowDown' ? 1 : -1);
+    return;
+  }
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    if (state.seriesOpen && state.seriesActiveIndex >= 0 && state.seriesMatches[state.seriesActiveIndex]) {
+      selectSeriesFromDropdown(state.seriesMatches[state.seriesActiveIndex].name);
+      return;
+    }
+    closeSeriesDropdown();
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    return;
+  }
+  if (event.key === 'Escape' && state.seriesOpen) {
+    event.preventDefault();
+    closeSeriesDropdown();
+    return;
+  }
+  if (event.key === 'Tab') closeSeriesDropdown();
+}
+
+function renderProjectOptions() {
+  if (!state.config) return;
+  if (state.seriesOpen) renderSeriesDropdown($('#projectInput').value);
 }
 
 function seriesConfig(project) {
@@ -709,6 +870,7 @@ async function loadState(project, opts = {}) {
 
   const previousProject = state.project;
   if (previousProject && previousProject !== data.project) {
+    closePlanModal();
     invalidateChatRequest();
     if (!opts.keepStatus) {
       state.lastStatus = '';
@@ -735,7 +897,9 @@ async function loadState(project, opts = {}) {
   state.archive = data.archive || '';
   state.episodes = data.episodes || [];
   state.incomplete = data.incomplete || [];
+  state.incompleteEpisodes = Array.isArray(data.incompleteEpisodes) ? data.incompleteEpisodes : [];
   state.chat = Array.isArray(data.chat) ? data.chat : [];
+  if (Array.isArray(data.jobs)) state.jobs = data.jobs;
   renderChat();
 
   if (!premisePair.ZH || opts.resetPremise) {
@@ -753,11 +917,20 @@ async function loadState(project, opts = {}) {
   showDurationHint('');
 
   const ids = state.episodes.map((e) => e.id);
+  const allIds = Array.from(new Set(ids.concat(state.incomplete))).sort((left, right) => {
+    const leftNumber = Number(String(left).replace(/^EP/i, '')) || 0;
+    const rightNumber = Number(String(right).replace(/^EP/i, '')) || 0;
+    return leftNumber - rightNumber;
+  });
   const wanted = opts.selectEp || state.selectedEp;
   if (ids.includes(wanted) || state.incomplete.includes(wanted)) {
     state.selectedEp = wanted;
   } else {
-    state.selectedEp = ids[ids.length - 1] || '';
+    state.selectedEp = allIds[allIds.length - 1] || '';
+  }
+  if (state.selectedEp && state.tab !== 'archive') {
+    const stages = episodeStages(state.selectedEp);
+    if (!stageTabDone(state.tab, stages)) state.tab = firstAvailableTab(stages);
   }
 
   renderEpisodes();
@@ -765,6 +938,44 @@ async function loadState(project, opts = {}) {
   updateButtons();
   if (state.selectedEp) ensureEpisodeContent(state.selectedEp);
   return data;
+}
+
+async function loadDraftChat() {
+  try {
+    const data = await api('/api/chat-history');
+    state.chat = Array.isArray(data.messages) ? data.messages : [];
+  } catch {
+    state.chat = [];
+  }
+  renderChat();
+  updateButtons();
+}
+
+function appendEpisodeTabs(group, id, stages, active) {
+  if (!active) return;
+  const tabs = episodeTabsFor(stages);
+  if (!tabs.length) return;
+  const chips = document.createElement('div');
+  chips.className = 'ep-artifacts';
+  chips.setAttribute('role', 'tablist');
+  chips.setAttribute('aria-label', id + ' 产物类型');
+  for (const item of tabs) {
+    const chip = document.createElement('button');
+    chip.type = 'button';
+    chip.className = 'ep-artifact' + (state.tab === item.id ? ' active' : '');
+    chip.dataset.tab = item.id;
+    chip.dataset.episode = id;
+    chip.setAttribute('role', 'tab');
+    chip.setAttribute('aria-selected', state.tab === item.id ? 'true' : 'false');
+    chip.tabIndex = state.tab === item.id ? 0 : -1;
+    chip.textContent = item.label;
+    chip.addEventListener('click', (event) => {
+      event.stopPropagation();
+      selectEpisode(id, item.id);
+    });
+    chips.appendChild(chip);
+  }
+  group.appendChild(chips);
 }
 
 function renderEpisodes() {
@@ -788,6 +999,7 @@ function renderEpisodes() {
   }
   for (const ep of state.episodes) {
     const active = ep.id === state.selectedEp;
+    const stages = episodeStages(ep.id);
     const group = document.createElement('article');
     group.className = 'episode-group' + (active ? ' active' : '');
     group.dataset.episode = ep.id;
@@ -815,34 +1027,13 @@ function renderEpisodes() {
     head.appendChild(statusSpan);
     head.addEventListener('click', () => selectEpisode(ep.id));
     group.appendChild(head);
-
-    if (active) {
-      const chips = document.createElement('div');
-      chips.className = 'ep-artifacts';
-      chips.setAttribute('role', 'tablist');
-      chips.setAttribute('aria-label', ep.id + ' 产物类型');
-      for (const item of EPISODE_TABS) {
-        const chip = document.createElement('button');
-        chip.type = 'button';
-        chip.className = 'ep-artifact' + (state.tab === item.id ? ' active' : '');
-        chip.dataset.tab = item.id;
-        chip.dataset.episode = ep.id;
-        chip.setAttribute('role', 'tab');
-        chip.setAttribute('aria-selected', state.tab === item.id ? 'true' : 'false');
-        chip.tabIndex = state.tab === item.id ? 0 : -1;
-        chip.textContent = item.label;
-        chip.addEventListener('click', (event) => {
-          event.stopPropagation();
-          selectEpisode(ep.id, item.id);
-        });
-        chips.appendChild(chip);
-      }
-      group.appendChild(chips);
-    }
+    appendEpisodeTabs(group, ep.id, stages, active);
     list.appendChild(group);
   }
   for (const id of state.incomplete) {
     const active = id === state.selectedEp;
+    const record = episodeRecord(id) || {};
+    const stages = episodeStages(id);
     const group = document.createElement('article');
     group.className = 'episode-group incomplete' + (active ? ' active' : '');
     group.dataset.episode = id;
@@ -851,7 +1042,7 @@ function renderEpisodes() {
     head.type = 'button';
     head.className = 'episode-group-head';
     head.setAttribute('aria-expanded', active ? 'true' : 'false');
-    head.title = id + ' 尚未生成完整产物，可点「重跑本集」重试';
+    head.title = id + ' 正在分段生成，点击查看已完成的产物';
 
     const idSpan = document.createElement('span');
     idSpan.className = 'ep-id';
@@ -859,17 +1050,18 @@ function renderEpisodes() {
 
     const titleSpan = document.createElement('span');
     titleSpan.className = 'ep-title';
-    titleSpan.textContent = '尚未完成';
+    titleSpan.textContent = record.title || stageProgressLabel(stages);
 
     const statusSpan = document.createElement('span');
-    statusSpan.className = 'ep-status error';
-    statusSpan.textContent = '未完成';
+    statusSpan.className = 'ep-status partial';
+    statusSpan.textContent = stageProgressLabel(stages);
 
     head.appendChild(idSpan);
     head.appendChild(titleSpan);
     head.appendChild(statusSpan);
     head.addEventListener('click', () => selectEpisode(id));
     group.appendChild(head);
+    appendEpisodeTabs(group, id, stages, active);
     list.appendChild(group);
   }
 }
@@ -880,7 +1072,12 @@ function selectEpisode(id, tab = '') {
     cancelEditingOutput();
   }
   state.selectedEp = id;
-  if (tab) state.tab = tab;
+  const stages = episodeStages(id);
+  if (tab) {
+    state.tab = tab;
+  } else if (!stageTabDone(state.tab, stages)) {
+    state.tab = firstAvailableTab(stages);
+  }
   renderEpisodes();
   renderOutput();
   updateButtons();
@@ -933,6 +1130,7 @@ function rawOutputText() {
   const ep = loadedEpisode(state.selectedEp);
   if (!ep) return '';
   if (state.tab === 'script') return ep.script || '';
+  if (state.tab === 'assets') return ep.assets || '';
   if (state.tab === 'image') return ep.image || '';
   if (state.tab === 'video') return ep.video || '';
   if (state.tab === 'validation') return ep.validation || '';
@@ -943,8 +1141,51 @@ function currentEpisode() {
   return (
     loadedEpisode(state.selectedEp) ||
     state.episodes.find((e) => e.id === state.selectedEp) ||
+    state.incompleteEpisodes.find((e) => e.id === state.selectedEp) ||
     null
   );
+}
+
+function episodeRecord(id) {
+  return (
+    state.episodes.find((item) => item.id === id) ||
+    state.incompleteEpisodes.find((item) => item.id === id) ||
+    loadedEpisode(id) ||
+    null
+  );
+}
+
+function episodeStages(id) {
+  const record = episodeRecord(id);
+  const stages = record && record.stages ? record.stages : {};
+  return {
+    script: stages.script === 'done' ? 'done' : 'pending',
+    assets: stages.assets === 'done' ? 'done' : 'pending',
+    image: stages.image === 'done' ? 'done' : 'pending',
+    video: stages.video === 'done' ? 'done' : 'pending',
+  };
+}
+
+function stageProgressLabel(stages) {
+  if (stages.script !== 'done') return '未开始';
+  if (stages.assets !== 'done') return '剧本已生成';
+  if (stages.image !== 'done') return '角色 / 资产已生成';
+  if (stages.video !== 'done') return '图片提示词已生成';
+  return '整集已完成';
+}
+
+function stageTabDone(tab, stages) {
+  if (tab === 'validation') return stages.video === 'done';
+  return stages[tab] === 'done';
+}
+
+function episodeTabsFor(stages) {
+  return EPISODE_TABS.filter((item) => stageTabDone(item.id, stages));
+}
+
+function firstAvailableTab(stages) {
+  const tabs = episodeTabsFor(stages);
+  return tabs.length ? tabs[0].id : 'script';
 }
 
 function translationKey() {
@@ -992,14 +1233,14 @@ function updateOutputContext() {
     context.textContent = '系列档案';
   } else {
     const ep = currentEpisode();
-    const summary = state.episodes.find((item) => item.id === state.selectedEp);
+    const summary = episodeRecord(state.selectedEp);
     context.textContent = ep
       ? ep.id +
         ((ep.title || (summary && summary.title)) ? ' · ' + (ep.title || summary.title) : '') +
         ' · ' +
         (OUTPUT_LABELS[state.tab] || '')
       : state.incomplete.includes(state.selectedEp)
-      ? state.selectedEp + ' · 尚未完成'
+      ? state.selectedEp + (summary && summary.title ? ' · ' + summary.title : ' · 尚未完成')
       : '选择一集查看产物';
   }
 
@@ -1121,11 +1362,11 @@ function renderOutput() {
     pre.textContent = loading
       ? '正在读取这一集的产物…'
       : loadError
-      ? '读取失败：' + loadError + '\n可点「重跑本集」重新生成。'
+      ? '读取失败：' + loadError + '\n可刷新页面，或从对应阶段重新生成。'
       : state.selectedEp && !loadedEpisode(state.selectedEp)
       ? '正在读取这一集的产物…'
       : incompleteSelected
-      ? '这一集尚未生成完整产物，可点左栏「重跑本集」重新生成。'
+      ? '这一阶段还没有生成，可点左栏对应的阶段按钮继续。'
       : state.tab === 'archive'
       ? '还没有系列档案，先生成一集。'
       : state.tab === 'validation'
@@ -1184,6 +1425,8 @@ async function saveOutput() {
     appendProgress('[错误] 当前产物不支持保存');
     return;
   }
+  const project = state.project;
+  const epId = ep.id;
 
   const saveBtn = $('#saveBtn');
   saveBtn.disabled = true;
@@ -1194,23 +1437,26 @@ async function saveOutput() {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
         project: state.project,
-        ep: ep.id,
+        ep: epId,
         file,
         text: editor.value,
       }),
     });
-    ep[state.tab] = editor.value;
-    const prefix = [state.project || '', state.tab, state.tab === 'archive' ? '' : state.selectedEp, ''].join('|');
+    const prefix = project + '|';
     for (const key of Array.from(translationCache.keys())) {
-      if (key.startsWith(prefix)) translationCache.delete(key);
+      if (key.startsWith(prefix) && key.includes('|' + epId + '|')) translationCache.delete(key);
     }
     for (const key of Array.from(translationErrors.keys())) {
-      if (key.startsWith(prefix)) translationErrors.delete(key);
+      if (key.startsWith(prefix) && key.includes('|' + epId + '|')) translationErrors.delete(key);
     }
     state.editing = false;
     editor.hidden = true;
-    renderOutput();
-    appendProgress('[已保存] ' + ep.id + ' / ' + file);
+    await loadState(project, {
+      selectEp: epId,
+      keepStatus: true,
+      refreshContent: true,
+    });
+    appendProgress('[已保存] ' + epId + ' / ' + file);
   } catch (err) {
     appendProgress('[错误] 保存失败：' + err.message);
   } finally {
@@ -1261,18 +1507,84 @@ function resetToNewSeries() {
   state.archive = '';
   state.episodes = [];
   state.incomplete = [];
+  state.incompleteEpisodes = [];
   state.selectedEp = '';
   state.tab = 'script';
   state.pendingProject = '';
   state.lastStatus = '';
   state.lastStatusText = '';
   state.cancelRequested = false;
+  closePlanModal();
   invalidateChatRequest();
   state.chat = [];
   renderChat();
   renderEpisodes();
   renderOutput();
   updateButtons();
+}
+
+function updateStagePanel() {
+  const target = $('#stageTarget');
+  const hint = $('#stageHint');
+  const buttons = Array.from(document.querySelectorAll('.stage-button'));
+  if (!target || !hint || !buttons.length) return;
+  const typed = typedProject();
+  const sameProject = Boolean(state.project && (!typed || typed === state.project));
+  const selected = Boolean(state.project && sameProject && state.selectedEp);
+  const stages = episodeStages(state.selectedEp);
+  const busy = state.starting || state.editing || projectBusy(state.project);
+  const record = selected ? episodeRecord(state.selectedEp) : null;
+  const targetLabel = selected
+    ? state.selectedEp + (record && record.title ? ' · ' + record.title : '')
+    : '选择一集';
+  target.textContent = targetLabel;
+
+  const prerequisites = {
+    script: true,
+    assets: stages.script === 'done',
+    image: stages.assets === 'done',
+    video: stages.image === 'done',
+  };
+  for (const button of buttons) {
+    const stage = STAGE_STEPS.find((item) => item.id === button.dataset.stage);
+    if (!stage) continue;
+    const done = stages[stage.id] === 'done';
+    const ready = selected && prerequisites[stage.id] && !busy;
+    button.disabled = !ready;
+    button.classList.toggle('done', done);
+    button.classList.toggle('ready', ready && !done);
+    const stateLabel = button.querySelector('small');
+    if (stateLabel) {
+      stateLabel.textContent = done
+        ? '已完成 · 可重生成'
+        : ready
+        ? stage.action
+        : '等待上一步';
+    }
+    button.title = done
+      ? stage.action + '（会先备份并清理过期下游产物）'
+      : stage.action;
+  }
+
+  if (!selected) {
+    hint.textContent = '先生成第 1 集剧本，或从右栏选择一集；审阅剧本后再逐步生成。';
+    return;
+  }
+  if (busy) {
+    hint.textContent = state.editing
+      ? '正在编辑产物，保存或取消后可继续生成。'
+      : '这个系列有任务在运行或排队。';
+    return;
+  }
+  const next = STAGE_STEPS.find((item) => stages[item.id] !== 'done');
+  if (!next) {
+    hint.textContent = '整集已完成；可以单独重生成任一阶段，下游会同步失效。';
+  } else if (!prerequisites[next.id]) {
+    const dep = next.id === 'assets' ? '剧本' : next.id === 'image' ? '角色 / 资产' : '图片提示词';
+    hint.textContent = '先完成「' + dep + '」，再生成「' + next.label + '」。';
+  } else {
+    hint.textContent = '下一步：' + next.action + '。生成完成后可在右栏查看，确认后再继续。';
+  }
 }
 
 function updateButtons() {
@@ -1317,12 +1629,35 @@ function updateButtons() {
     $(selector).disabled = state.starting || state.editing || targetBusy;
   }
   $('#projectInput').disabled = state.starting;
+  if (state.starting) closeSeriesDropdown();
   $('#batchCount').disabled = generationBlocked;
   $('#batchRetry').disabled = generationBlocked;
   $('#batchContinue').disabled = generationBlocked;
   $('#openSeriesLibrary').disabled = state.starting || state.editing;
 
-  $('#chatSend').disabled = state.starting || targetRunning || chatSending;
+  $('#chatSend').disabled = state.starting || chatSending;
+  const planButton = $('#chatPlan');
+  if (planButton) {
+    const hasConversation = state.chat.some(
+      (item) => item && (item.role === 'user' || item.role === 'assistant') && item.content
+    );
+    planButton.disabled =
+      state.starting ||
+      chatSending ||
+      state.planBusy ||
+      state.planApplying ||
+      !hasConversation ||
+      Boolean(targetProject && projectBusy(targetProject));
+    planButton.textContent = state.planBusy
+      ? '整理中…'
+      : state.planApplying
+      ? '应用中…'
+      : '整理成制作方案';
+  }
+  const newIdeaButton = $('#chatNewIdea');
+  if (newIdeaButton) newIdeaButton.disabled = state.starting || state.planApplying;
+  const quickButtons = document.querySelectorAll('#chatQuick .chat-chip');
+  for (const button of quickButtons) button.disabled = state.starting || chatSending;
   const newCharacterBtn = $('#newCharacter');
   if (newCharacterBtn) newCharacterBtn.disabled = state.starting || targetBusy || !state.project;
   const cancellable = jobsForProject(state.project).filter(
@@ -1337,7 +1672,7 @@ function updateButtons() {
     !state.selectedEp ||
     state.editing ||
     Boolean(typed && typed !== state.project);
-  $('#rerunEp').textContent = state.selectedEp ? '重跑 ' + state.selectedEp : '重跑本集';
+  $('#rerunEp').textContent = state.selectedEp ? '一键全生成 ' + state.selectedEp : '一键全生成';
   const exportBtn = $('#exportSeries');
   if (exportBtn) {
     const counts = state.project
@@ -1355,7 +1690,9 @@ function updateButtons() {
   else if (state.starting) setStatus('准备生成…', 'running');
   else if (state.activeJob) {
     const active = state.activeJob;
-    const suffix = active.ep ? ' ' + active.ep : '';
+    const suffix =
+      (active.ep ? ' ' + active.ep : '') +
+      (active.stageLabel ? ' · ' + active.stageLabel : '');
     setStatus(
       active.project === state.project ? '生成中' + suffix : '后台生成中 · ' + active.project,
       'running'
@@ -1368,6 +1705,9 @@ function updateButtons() {
 
   updateModelSettingsLock();
   updateOutputButtons();
+  updateStagePanel();
+  updateChatHint();
+  maybeFlushPendingChat();
 }
 
 // ---------- 生成一集 ----------
@@ -1467,12 +1807,29 @@ async function startGeneration(mode, options = {}) {
   if (state.editing) cancelEditingOutput();
   let project = String(options.project || typedProject() || state.project || '').trim();
   const startEp = String(options.startEp || '').trim();
+  const stage = ['all', 'script', 'assets', 'image', 'video'].includes(options.stage)
+    ? options.stage
+    : 'all';
+  const stageLabel =
+    stage === 'script'
+      ? '剧本'
+      : stage === 'assets'
+      ? '角色 / 资产'
+      : stage === 'image'
+      ? '图片提示词'
+      : stage === 'video'
+      ? '视频提示词'
+      : '一键全生成';
   if (!project) {
     appendProgress('[错误] 请先选择或新建一个系列');
     return;
   }
   if (/[\\/:*?"<>|]/.test(project)) {
     appendProgress('[错误] 系列名不能包含 \\ / : * ? " < > |');
+    return;
+  }
+  if (['assets', 'image', 'video'].includes(stage) && !startEp) {
+    appendProgress('[错误] 请先从右栏选择一集，再生成「' + stageLabel + '」');
     return;
   }
 
@@ -1532,6 +1889,8 @@ async function startGeneration(mode, options = {}) {
     const maxCount = Number($('#batchCount').max) || 20;
     const count = startEp
       ? 1
+      : ['assets', 'image', 'video'].includes(stage)
+      ? 1
       : Math.max(1, Math.min(maxCount, Number.isFinite(countInput) ? Math.round(countInput) : 1));
     if (!startEp) $('#batchCount').value = String(count);
     const retry = !startEp && $('#batchRetry').checked ? 1 : 0;
@@ -1542,7 +1901,9 @@ async function startGeneration(mode, options = {}) {
     state.pollFailures = 0;
     setStatus('生成中…', 'running');
     updateButtons();
-    const label = startEp ? '提交重跑任务：' + project + ' / ' + startEp : '提交生成任务：' + project;
+    const label = startEp
+      ? '提交任务：' + project + ' / ' + startEp + ' / ' + stageLabel
+      : '提交任务：' + project + ' / ' + stageLabel;
     $('#progressLog').textContent =
       label +
       (count > 1 ? '\n连续排队 ' + count + ' 集' + (retry ? '，失败自动重试一次' : '') : '') +
@@ -1559,6 +1920,7 @@ async function startGeneration(mode, options = {}) {
           epSeconds: durations.epSeconds,
           shotSeconds: durations.shotSeconds,
           mode: startEp ? 'rerun' : mode,
+          stage,
           count,
           retry,
           continueOnError,
@@ -1609,6 +1971,31 @@ async function rerunCurrentEpisode() {
   await startGeneration('next', {
     project: state.project,
     startEp: state.selectedEp,
+    stage: 'all',
+  });
+}
+
+async function startSelectedStage(stage) {
+  if (projectBusy(state.project) || state.starting || state.editing) return;
+  if (!state.project || !state.selectedEp) {
+    appendProgress('[错误] 请先从右栏选择一集');
+    return;
+  }
+  const stages = episodeStages(state.selectedEp);
+  const dependencies = {
+    script: true,
+    assets: stages.script === 'done',
+    image: stages.assets === 'done',
+    video: stages.image === 'done',
+  };
+  if (!dependencies[stage]) {
+    appendProgress('[错误] 请先完成上一阶段');
+    return;
+  }
+  await startGeneration('next', {
+    project: state.project,
+    startEp: state.selectedEp,
+    stage,
   });
 }
 
@@ -1662,7 +2049,8 @@ function jobStatusLabel(job) {
 
 function jobEpisodeLabel(job) {
   if (!job) return '';
-  return job.ep || job.startEp || (job.mode === 'first' ? '第 1 集' : '下一集');
+  const target = job.ep || job.startEp || (job.mode === 'first' ? '第 1 集' : '下一集');
+  return target + (job.stageLabel ? ' · ' + job.stageLabel : '');
 }
 
 async function cancelSpecificJob(jobId) {
@@ -1848,13 +2236,25 @@ function appendProgress(line) {
 }
 
 // ---------- 聊剧情 ----------
+function chatTextToHtml(text) {
+  const escaped = String(text || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+  return escaped
+    .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+    .replace(/`([^`]+)`/g, '<code>$1</code>');
+}
+
 function renderChat() {
   const box = $('#chatMessages');
   box.innerHTML = '';
   if (!state.chat.length) {
     const empty = document.createElement('div');
     empty.className = 'chat-empty';
-    empty.textContent = '先聊聊你想写的故事：人物、冲突、每集想留下的钩子。';
+    empty.textContent = '先聊你想拍什么：一句想法、一个画面、一个人物都可以。聊清楚后点「整理成制作方案」。';
     box.appendChild(empty);
     return;
   }
@@ -1863,28 +2263,134 @@ function renderChat() {
     row.className = 'msg ' + (m.role === 'system' ? 'system' : m.role);
     const bubble = document.createElement('div');
     bubble.className = 'bubble';
-    bubble.textContent = m.content;
-    row.appendChild(bubble);
+    if (m.role === 'assistant') {
+      bubble.innerHTML = chatTextToHtml(m.content);
+      const wrap = document.createElement('div');
+      wrap.className = 'bubble-wrap';
+      wrap.appendChild(bubble);
+      const actions = document.createElement('div');
+      actions.className = 'bubble-actions';
+      const adopt = document.createElement('button');
+      adopt.type = 'button';
+      adopt.className = 'bubble-action';
+      adopt.textContent = '采纳为梗概';
+      adopt.addEventListener('click', () => adoptChatAsPremise(m.content));
+      actions.appendChild(adopt);
+      wrap.appendChild(actions);
+      row.appendChild(wrap);
+    } else {
+      bubble.textContent = m.content;
+      row.appendChild(bubble);
+    }
     box.appendChild(row);
   }
   box.scrollTop = box.scrollHeight;
 }
 
+function updateChatHint() {
+  const hint = $('#chatHint');
+  if (!hint) return;
+  const target = typedProject() || state.project;
+  const waitingForTarget = Boolean(pendingChat && pendingChat.project === target);
+  const planHint = $('#chatPlanHint');
+  if (state.planBusy) {
+    hint.textContent = '正在把对话整理成制作方案，可能需要一会儿…';
+  } else if (waitingForTarget) {
+    hint.textContent = '消息已记录，当前系列生成完成后会自动回复。';
+  } else if (target && projectBusy(target)) {
+    hint.textContent = '当前系列有任务在生成或排队，仍可发送；回复会等这些任务结束后开始。';
+  } else if (!target) {
+    hint.textContent = '可以直接开聊；整理成方案后会创建新系列，不需要先建目录。';
+  } else {
+    hint.textContent = '继续聊人物、冲突和分集钩子；方向够了就整理成制作方案。';
+  }
+  if (planHint) {
+    if (state.planBusy) planHint.textContent = '正在生成方案预览…';
+    else if (target && projectBusy(target)) planHint.textContent = '等生成任务结束后可整理方案';
+    else if (!state.chat.some((item) => item.role === 'user' || item.role === 'assistant')) {
+      planHint.textContent = '先聊几句，再整理成可执行方案';
+    } else {
+      planHint.textContent = '会写入系列、人物和分集计划，可先预览再应用';
+    }
+  }
+}
+
+function chatPayload(project) {
+  return {
+    project: project || '',
+    premise: $('#premise').value.trim(),
+    style: $('#styleSelect').value,
+    messages: state.chat.filter((m) => m.role === 'user' || m.role === 'assistant'),
+  };
+}
+
+function adoptChatAsPremise(text) {
+  const value = String(text || '')
+    .replace(/\*\*(.+?)\*\*/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .trim();
+  if (!value) return;
+  premiseLang = 'ZH';
+  premisePair = { ZH: value, EN: '' };
+  $('#premise').value = value;
+  state.loadedPremise = value;
+  renderPremiseLang();
+  updateButtons();
+  appendProgress('[已采纳] 这条回复已放入故事梗概，可以继续修改或整理成制作方案。');
+}
+
+async function startNewSeriesDraft() {
+  if (state.starting || state.planApplying) return;
+  if (state.editing && !confirm('当前有未保存的产物修改，放弃并开始新剧？')) return;
+  if (state.editing) cancelEditingOutput();
+  if (state.chat.length) {
+    const ok = confirm('开始一部新剧会清空当前聊天，已有系列和文件不会被删除。继续？');
+    if (!ok) return;
+  }
+  resetToNewSeries();
+  $('#projectInput').value = '';
+  $('#premise').value = '';
+  premisePair = { ZH: '', EN: '' };
+  state.loadedPremise = '';
+  state.chat = [];
+  renderChat();
+  try {
+    await api('/api/chat-history', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ project: '', messages: [] }),
+    });
+  } catch {
+    /* 草稿清理失败不影响继续创作 */
+  }
+  closeSeriesDropdown();
+  updateButtons();
+  $('#chatText').focus();
+}
+
 async function sendChat() {
   const input = $('#chatText');
   const text = input.value.trim();
-  if (!text || chatSending || state.starting || projectRunning(state.project)) return;
-  const project = typedProject() || state.project;
-  if (!project) {
-    appendProgress('[错误] 请先选择或新建一个系列');
-    return;
-  }
-  const requestId = ++chatRequestId;
-
+  if (!text || chatSending || state.starting) return;
+  const project = typedProject() || state.project || '';
   state.chat.push({ role: 'user', content: text });
   input.value = '';
   renderChat();
 
+  if (project && projectBusy(project)) {
+    pendingChat = { project, payload: chatPayload(project) };
+    updateButtons();
+    syncChatHistory(project).catch(() => {});
+    return;
+  }
+  if (pendingChat && pendingChat.project === project) {
+    pendingChat.payload = chatPayload(project);
+    updateButtons();
+    maybeFlushPendingChat();
+    return;
+  }
+
+  const requestId = ++chatRequestId;
   chatSending = true;
   $('#chatSend').disabled = true;
   $('#chatSend').textContent = '思考中…';
@@ -1893,12 +2399,52 @@ async function sendChat() {
     const data = await api('/api/chat', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        project,
-        premise: $('#premise').value.trim(),
-        style: $('#styleSelect').value,
-        messages: state.chat.filter((m) => m.role === 'user' || m.role === 'assistant'),
-      }),
+      body: JSON.stringify(chatPayload(project)),
+    });
+    if (requestId !== chatRequestId || (typedProject() || state.project || '') !== project) return;
+    state.chat.push({ role: 'assistant', content: data.reply });
+  } catch (err) {
+    if (requestId !== chatRequestId || (typedProject() || state.project || '') !== project) return;
+    state.chat.push({ role: 'system', content: '[错误] ' + err.message });
+  } finally {
+    if (requestId === chatRequestId) {
+      chatSending = false;
+      $('#chatSend').textContent = '发送';
+      updateButtons();
+      renderChat();
+      syncChatHistory(project).catch(() => {});
+    }
+  }
+}
+
+function maybeFlushPendingChat() {
+  if (!pendingChat || chatSending || state.starting) return;
+  const target = typedProject() || state.project;
+  if (pendingChat.project !== target) return;
+  if (!state.config || !state.config.projects.includes(pendingChat.project)) {
+    pendingChat = null;
+    updateChatHint();
+    return;
+  }
+  if (projectBusy(pendingChat.project)) return;
+  flushPendingChat().catch(() => {});
+}
+
+async function flushPendingChat() {
+  const pending = pendingChat;
+  if (!pending) return;
+  pendingChat = null;
+  const project = pending.project;
+  const requestId = ++chatRequestId;
+  chatSending = true;
+  $('#chatSend').disabled = true;
+  $('#chatSend').textContent = '思考中…';
+  updateChatHint();
+  try {
+    const data = await api('/api/chat', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(pending.payload),
     });
     if (requestId !== chatRequestId || (typedProject() || state.project) !== project) return;
     state.chat.push({ role: 'assistant', content: data.reply });
@@ -1917,13 +2463,307 @@ async function sendChat() {
 }
 
 async function syncChatHistory(project) {
-  if (!project) return;
+  if (project === undefined || project === null) return;
   const messages = state.chat.filter((item) => item && item.role && item.content);
   await api('/api/chat-history', {
     method: 'PUT',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ project, messages }),
+    body: JSON.stringify({ project: project || '', messages }),
   });
+}
+
+function renderPlanCharacters(plan) {
+  const box = $('#planCharacters');
+  box.innerHTML = '';
+  const characters = (plan && Array.isArray(plan.characters) && plan.characters) || [];
+  if (!characters.length) {
+    box.innerHTML = '<div class="empty">方案里还没有角色，可以继续聊一轮补充，或应用后手动新建。</div>';
+    return;
+  }
+  for (const character of characters) {
+    const card = document.createElement('div');
+    card.className = 'plan-character';
+    const name = document.createElement('strong');
+    name.textContent =
+      (character.displayName || character.name) +
+      (character.displayName && character.name && character.displayName !== character.name
+        ? ' · ' + character.name
+        : '');
+    const detail = document.createElement('small');
+    const bits = [];
+    if (character.role) bits.push(character.role);
+    if (character.gender) bits.push(character.gender);
+    if (character.age) bits.push(character.age + ' 岁');
+    if (character.notes) bits.push(character.notes);
+    detail.textContent = bits.join(' · ') || '待补充人物设定';
+    card.appendChild(name);
+    card.appendChild(detail);
+    box.appendChild(card);
+  }
+}
+
+function renderPlanArc(plan) {
+  const box = $('#planArc');
+  box.innerHTML = '';
+  const episodes = (plan && Array.isArray(plan.seasonArc) && plan.seasonArc) || [];
+  if (!episodes.length) {
+    box.innerHTML = '<div class="empty">方案里还没有分集计划。</div>';
+    return;
+  }
+  for (const episode of episodes) {
+    const row = document.createElement('div');
+    row.className = 'plan-episode';
+    const head = document.createElement('div');
+    head.className = 'plan-episode-head';
+    const id = document.createElement('strong');
+    id.textContent = episode.id || ('EP' + String(episode.episode || '').padStart(3, '0'));
+    const title = document.createElement('span');
+    title.textContent = episode.title || '';
+    head.appendChild(id);
+    head.appendChild(title);
+    const summary = document.createElement('p');
+    summary.textContent = episode.summary || '待细化';
+    row.appendChild(head);
+    row.appendChild(summary);
+    if (episode.hook) {
+      const hook = document.createElement('small');
+      hook.textContent = '钩子：' + episode.hook;
+      row.appendChild(hook);
+    }
+    if (Array.isArray(episode.beats) && episode.beats.length) {
+      const beats = document.createElement('small');
+      beats.textContent = '节拍：' + episode.beats.join(' / ');
+      row.appendChild(beats);
+    }
+    box.appendChild(row);
+  }
+}
+
+function openPlanModal(data) {
+  const plan = data && data.plan;
+  if (!plan) return;
+  state.plan = plan;
+  state.planOpener = document.activeElement;
+  $('#planTitle').value = plan.title || '';
+  $('#planProject').value = data.suggestedProject || typedProject() || state.project || '';
+  $('#planLogline').value = plan.logline || '';
+  $('#planPremise').value = plan.premise || '';
+  fillStyleSelect($('#planStyle'), plan.style || $('#styleSelect').value || '');
+  $('#planEpSeconds').value = String(plan.epSeconds || 36);
+  $('#planShotSeconds').value = String(plan.shotSeconds || 6);
+  $('#planVisualStyle').value = plan.visualStyle || '';
+  $('#planNotes').value = plan.notes || '';
+  const arcCount = Array.isArray(plan.seasonArc) ? plan.seasonArc.length : 0;
+  $('#planEpisodeCount').textContent =
+    String(plan.episodeCount || arcCount) +
+    ' 集' +
+    (plan.startEpisode > 1 ? ' · 从 EP' + String(plan.startEpisode).padStart(3, '0') + ' 开始' : '') +
+    (arcCount < (plan.episodeCount || 0) ? ' · 已细化 ' + arcCount + ' 集' : '');
+  $('#planLead').textContent = data.projectExists
+    ? '将更新现有系列「' + (data.project || state.project) + '」的设定和后续分集计划；已生成剧集、资产和产物不会被删除。'
+    : '将创建新系列「' + (data.suggestedProject || plan.title) + '」，并写入梗概、角色和分集计划。';
+  const startEpisode = Number(plan.startEpisode) || 1;
+  $('#planApplyGenerate').textContent =
+    startEpisode > 1
+      ? '应用并生成 EP' + String(startEpisode).padStart(3, '0') + ' 剧本'
+      : '应用并生成第 1 集剧本';
+  $('#planError').textContent = Array.isArray(data.warnings) ? data.warnings.join(' ') : '';
+  $('#planError').className = 'form-hint' + (data.warnings && data.warnings.length ? ' warning' : '');
+  renderPlanCharacters(plan);
+  renderPlanArc(plan);
+  $('#planModal').hidden = false;
+  $('#planProject').focus();
+  $('#planProject').select();
+}
+
+function closePlanModal() {
+  const modal = $('#planModal');
+  if (!modal || modal.hidden) {
+    state.plan = null;
+    return;
+  }
+  modal.hidden = true;
+  state.plan = null;
+  state.planApplying = false;
+  const opener = state.planOpener;
+  state.planOpener = null;
+  if (opener && document.contains(opener) && !opener.disabled) opener.focus();
+  updateButtons();
+}
+
+function planDurationValues() {
+  const epRaw = Number($('#planEpSeconds').value);
+  const shotRaw = Number($('#planShotSeconds').value);
+  const error = $('#planError');
+  if (!Number.isFinite(epRaw) || !Number.isFinite(shotRaw)) {
+    error.textContent = '请输入有效的每集时长和单镜时长。';
+    error.className = 'form-hint error';
+    return null;
+  }
+  const ep = Math.max(12, Math.min(60, Math.round(epRaw)));
+  const shot = Math.max(3, Math.min(10, Math.round(shotRaw)));
+  const sceneCount = Math.max(2, Math.min(6, Math.round(ep / shot)));
+  const actual = sceneCount * shot;
+  const tolerance = Math.max(3, Math.round(ep * 0.15));
+  if (Math.abs(actual - ep) > tolerance) {
+    error.textContent =
+      '时长不匹配：每集 ' + ep + ' 秒、单镜 ' + shot + ' 秒，按 2~6 场会得到 ' + actual + ' 秒。';
+    error.className = 'form-hint error';
+    return null;
+  }
+  $('#planEpSeconds').value = String(ep);
+  $('#planShotSeconds').value = String(shot);
+  error.textContent = '';
+  error.className = 'form-hint';
+  return { epSeconds: ep, shotSeconds: shot };
+}
+
+function collectPlanDraft() {
+  if (!state.plan) return null;
+  const project = $('#planProject').value.trim();
+  const title = $('#planTitle').value.trim();
+  const premise = $('#planPremise').value.trim();
+  const error = $('#planError');
+  if (!project) {
+    error.textContent = '请填写系列目录名。';
+    error.className = 'form-hint error';
+    $('#planProject').focus();
+    return null;
+  }
+  if (/[\\/:*?"<>|]/.test(project)) {
+    error.textContent = '系列目录名不能包含 \\ / : * ? " < > |';
+    error.className = 'form-hint error';
+    $('#planProject').focus();
+    return null;
+  }
+  if (!title) {
+    error.textContent = '请填写剧名。';
+    error.className = 'form-hint error';
+    $('#planTitle').focus();
+    return null;
+  }
+  if (!premise) {
+    error.textContent = '请填写故事梗概。';
+    error.className = 'form-hint error';
+    $('#planPremise').focus();
+    return null;
+  }
+  const durations = planDurationValues();
+  if (!durations) return null;
+  return {
+    project,
+    plan: {
+      ...state.plan,
+      title,
+      logline: $('#planLogline').value.trim(),
+      premise,
+      style: $('#planStyle').value,
+      epSeconds: durations.epSeconds,
+      shotSeconds: durations.shotSeconds,
+      visualStyle: $('#planVisualStyle').value.trim(),
+      notes: $('#planNotes').value.trim(),
+    },
+  };
+}
+
+async function applyChatPlan(generate) {
+  if (state.planApplying || !state.plan) return;
+  if (state.editing && !confirm('当前有未保存的产物修改，放弃并应用方案？')) return;
+  if (state.editing) cancelEditingOutput();
+  const draft = collectPlanDraft();
+  if (!draft) return;
+  state.planApplying = true;
+  const buttons = [$('#planApply'), $('#planApplyGenerate'), $('#planCancel')];
+  for (const button of buttons) button.disabled = true;
+  $('#planApplyGenerate').textContent = '应用中…';
+  $('#planError').textContent = '';
+  $('#planError').className = 'form-hint';
+  try {
+    const data = await api('/api/chat/apply', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        project: draft.project,
+        plan: draft.plan,
+        messages: state.chat,
+      }),
+    });
+    closePlanModal();
+    await refreshConfigSummary();
+    $('#projectInput').value = data.project;
+    premiseLang = 'ZH';
+    premisePair = { ZH: data.series.premise || draft.plan.premise, EN: '' };
+    $('#premise').value = premisePair.ZH;
+    state.loadedPremise = premisePair.ZH;
+    $('#styleSelect').value = data.series.style || draft.plan.style || $('#styleSelect').value;
+    $('#epSeconds').value = String(data.series.epSeconds || draft.plan.epSeconds || 36);
+    $('#shotSeconds').value = String(data.series.shotSeconds || draft.plan.shotSeconds || 6);
+    await loadState(data.project, { resetPremise: true, clearStatus: true });
+    appendProgress(
+      '[方案已应用] ' +
+        data.project +
+        ' · ' +
+        (data.created ? '新系列' : '更新系列') +
+        ' · ' +
+        (Number(data.nextEpisode) > 1
+          ? '下一集 EP' + String(data.nextEpisode).padStart(3, '0')
+          : '第 1 集')
+    );
+    if (generate) {
+      await startGeneration(Number(data.nextEpisode) > 1 ? 'next' : 'first', {
+        project: data.project,
+        stage: 'script',
+      });
+    } else {
+      $('#chatText').focus();
+    }
+  } catch (error) {
+    $('#planError').textContent = error.message;
+    $('#planError').className = 'form-hint error';
+    for (const button of buttons) button.disabled = false;
+  } finally {
+    state.planApplying = false;
+    for (const button of buttons) button.disabled = false;
+    updateButtons();
+  }
+}
+
+async function generatePlanPreview() {
+  if (state.planBusy || chatSending || state.starting) return;
+  const target = typedProject() || state.project || '';
+  if (target && projectBusy(target)) {
+    appendProgress('[提示] 当前系列正在生成，等任务结束后再整理方案。');
+    updateChatHint();
+    return;
+  }
+  const hasConversation = state.chat.some(
+    (item) => item && (item.role === 'user' || item.role === 'assistant') && item.content
+  );
+  if (!hasConversation && !$('#premise').value.trim()) {
+    appendProgress('[提示] 先聊几句或填写故事梗概，再整理方案。');
+    $('#chatText').focus();
+    return;
+  }
+  state.planBusy = true;
+  updateButtons();
+  try {
+    const data = await api('/api/chat/plan', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(chatPayload(target)),
+    });
+    openPlanModal(data);
+  } catch (error) {
+    appendProgress('[错误] 整理方案失败：' + error.message);
+    if (!$('#planModal').hidden) {
+      $('#planError').textContent = error.message;
+      $('#planError').className = 'form-hint error';
+    }
+  } finally {
+    state.planBusy = false;
+    updateButtons();
+    updateChatHint();
+  }
 }
 
 async function aiPremise() {
@@ -2371,6 +3211,7 @@ function renderSeriesLibrary(series) {
     const factList = [
       ['完整集', String(item.completeCount || 0)],
       ['未完成', String(item.incompleteCount || 0)],
+      ['待生成集', item.pendingPlannedCount ? String(item.pendingPlannedCount) : '-'],
       ['下一集', item.nextEpisode || '-'],
       ['风格', item.style || '未设置'],
       ['模型', item.modelProfile ? item.modelLabel || item.modelProfile : '跟随全局'],
@@ -2846,6 +3687,13 @@ async function submitCharacterImport() {
 // ---------- 事件 ----------
 function bindEvents() {
   $('#topbarModel').addEventListener('click', openModelModal);
+  $('#planClose').addEventListener('click', closePlanModal);
+  $('#planCancel').addEventListener('click', closePlanModal);
+  $('#planModal').addEventListener('click', (e) => {
+    if (e.target === $('#planModal')) closePlanModal();
+  });
+  $('#planApply').addEventListener('click', () => applyChatPlan(false));
+  $('#planApplyGenerate').addEventListener('click', () => applyChatPlan(true));
   $('#modelClose').addEventListener('click', closeModelModal);
   $('#modelModal').addEventListener('click', (e) => {
     if (e.target === $('#modelModal')) closeModelModal();
@@ -2867,13 +3715,7 @@ function bindEvents() {
   });
   $('#seriesNew').addEventListener('click', () => {
     closeSeriesLibrary();
-    resetToNewSeries();
-    $('#projectInput').value = '';
-    $('#premise').value = '';
-    premisePair = { ZH: '', EN: '' };
-    state.loadedPremise = '';
-    updateButtons();
-    $('#projectInput').focus();
+    startNewSeriesDraft().catch((error) => appendProgress('[错误] ' + error.message));
   });
   $('#seriesSettingsClose').addEventListener('click', closeSeriesSettings);
   $('#seriesSettingsCancel').addEventListener('click', closeSeriesSettings);
@@ -2918,8 +3760,10 @@ function bindEvents() {
   $('#characterModal').addEventListener('keydown', trapModalFocus);
   $('#seriesModal').addEventListener('keydown', trapModalFocus);
   $('#seriesSettingsModal').addEventListener('keydown', trapModalFocus);
+  $('#planModal').addEventListener('keydown', trapModalFocus);
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && !$('#seriesSettingsModal').hidden) closeSeriesSettings();
+    if (e.key === 'Escape' && !$('#planModal').hidden) closePlanModal();
+    else if (e.key === 'Escape' && !$('#seriesSettingsModal').hidden) closeSeriesSettings();
     else if (e.key === 'Escape' && !$('#seriesModal').hidden) closeSeriesLibrary();
     else if (e.key === 'Escape' && !$('#modelModal').hidden) closeModelModal();
     else if (e.key === 'Escape' && !$('#characterModal').hidden) closeCharacterModal();
@@ -2929,8 +3773,24 @@ function bindEvents() {
     }
   });
 
-  $('#projectInput').addEventListener('input', updateButtons);
-  $('#projectInput').addEventListener('change', async (e) => {
+  const projectInput = $('#projectInput');
+  const seriesCombo = projectInput.closest('.series-combo');
+  projectInput.addEventListener('input', () => {
+    updateButtons();
+    openSeriesDropdown(projectInput.value);
+  });
+  projectInput.addEventListener('focus', () => openSeriesDropdown(''));
+  projectInput.addEventListener('click', () => {
+    if (!state.seriesOpen) openSeriesDropdown('');
+  });
+  projectInput.addEventListener('keydown', handleProjectKeydown);
+  document.addEventListener('pointerdown', (event) => {
+    if (state.seriesOpen && seriesCombo && !seriesCombo.contains(event.target)) {
+      closeSeriesDropdown();
+    }
+  });
+  projectInput.addEventListener('change', async (e) => {
+    closeSeriesDropdown();
     const project = e.target.value.trim();
     if (!project) {
       e.target.value = state.project || '';
@@ -2968,15 +3828,21 @@ function bindEvents() {
       appendProgress('[错误] 加载系列失败：' + err.message);
     }
   });
-  $('#genFirst').addEventListener('click', () => startGeneration('first'));
-  $('#genNext').addEventListener('click', () => startGeneration('next'));
+  $('#genFirst').addEventListener('click', () => startGeneration('first', { stage: 'script' }));
+  $('#genNext').addEventListener('click', () => startGeneration('next', { stage: 'script' }));
   $('#rerunEp').addEventListener('click', rerunCurrentEpisode);
+  for (const button of document.querySelectorAll('.stage-button')) {
+    button.addEventListener('click', () => startSelectedStage(button.dataset.stage));
+  }
   $('#cancelRun').addEventListener('click', cancelGeneration);
   $('#exportSeries').addEventListener('click', () => {
     if (state.project) downloadSeriesExport(state.project);
   });
   $('#aiPremise').addEventListener('click', aiPremise);
-  $('#aiSeries').addEventListener('click', aiSeries);
+  $('#aiSeries').addEventListener('click', () => {
+    closeSeriesDropdown();
+    aiSeries();
+  });
   $('#newCharacter').addEventListener('click', () => openCharacterModal());
   $('#archiveBtn').addEventListener('click', activateArchive);
   $('#outputLang').addEventListener('click', toggleOutputLanguage);
@@ -2998,6 +3864,20 @@ function bindEvents() {
     $(selector).addEventListener('change', updateButtons);
   }
   $('#chatSend').addEventListener('click', sendChat);
+  $('#chatPlan').addEventListener('click', generatePlanPreview);
+  $('#chatNewIdea').addEventListener('click', () => {
+    startNewSeriesDraft().catch((error) => appendProgress('[错误] ' + error.message));
+  });
+  for (const button of document.querySelectorAll('#chatQuick .chat-chip')) {
+    button.addEventListener('click', () => {
+      if (chatSending || state.starting) return;
+      const prompt = button.dataset.prompt || button.textContent.trim();
+      const input = $('#chatText');
+      input.value = prompt;
+      input.focus();
+      input.setSelectionRange(prompt.length, prompt.length);
+    });
+  }
 
   $('#chatText').addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey) {

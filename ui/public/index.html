@@ -25,11 +25,12 @@
 
       <div class="field-with-action">
         <label for="projectInput">系列</label>
-        <div class="input-wrap input-single">
-          <input id="projectInput" list="seriesList" placeholder="选择或输入系列名" title="选择已有系列，或输入新系列名">
+        <div class="input-wrap input-single series-combo">
+          <input id="projectInput" placeholder="选择或输入系列名" title="选择已有系列，或输入新系列名" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="seriesDropdown" autocomplete="off">
+          <span class="series-caret" aria-hidden="true"></span>
           <button id="aiSeries" class="ai-inline" type="button" title="根据梗概生成系列名">✦ AI</button>
+          <div id="seriesDropdown" class="series-dropdown" role="listbox" aria-label="已有系列" hidden></div>
         </div>
-        <datalist id="seriesList"></datalist>
         <button id="openSeriesLibrary" class="ghost series-library-btn" type="button">系列库 · 多剧管理</button>
       </div>
 
@@ -66,12 +67,38 @@
         <input id="batchContinue" type="checkbox">
       </label>
 
+      <div class="stage-panel" aria-labelledby="stagePanelTitle">
+        <div class="stage-panel-head">
+          <strong id="stagePanelTitle">分段生成</strong>
+          <span id="stageTarget" class="stage-target">选择一集</span>
+        </div>
+        <div id="stageSteps" class="stage-steps">
+          <button class="stage-button" data-stage="script" type="button" disabled>
+            <span class="stage-index">1</span>
+            <span class="stage-copy"><strong>剧本</strong><small>待生成</small></span>
+          </button>
+          <button class="stage-button" data-stage="assets" type="button" disabled>
+            <span class="stage-index">2</span>
+            <span class="stage-copy"><strong>角色 / 资产</strong><small>待生成</small></span>
+          </button>
+          <button class="stage-button" data-stage="image" type="button" disabled>
+            <span class="stage-index">3</span>
+            <span class="stage-copy"><strong>图片提示词</strong><small>待生成</small></span>
+          </button>
+          <button class="stage-button" data-stage="video" type="button" disabled>
+            <span class="stage-index">4</span>
+            <span class="stage-copy"><strong>视频提示词</strong><small>待生成</small></span>
+          </button>
+        </div>
+        <p id="stageHint" class="stage-hint">先生成剧本，审阅修改后再生成角色 / 资产和提示词。</p>
+      </div>
+
       <div class="row two actions">
-        <button id="genFirst" class="primary" type="button">生成第 1 集</button>
-        <button id="genNext" class="primary" type="button">生成下一集</button>
+        <button id="genFirst" class="primary" type="button">生成第 1 集剧本</button>
+        <button id="genNext" class="primary" type="button">生成下一集剧本</button>
       </div>
       <div class="row two actions">
-        <button id="rerunEp" class="ghost" type="button" disabled>重跑本集</button>
+        <button id="rerunEp" class="ghost" type="button" disabled>一键全生成</button>
         <button id="cancelRun" class="ghost danger" type="button" disabled>取消生成</button>
       </div>
 
@@ -94,12 +121,25 @@
 
     <!-- 中栏：聊剧情 -->
     <section class="panel chat">
-      <h2>聊剧情</h2>
-      <p class="hint">聊清楚人物、冲突和下集钩子，左栏就能生成剧本与提示词。</p>
+      <div class="chat-panel-head">
+        <h2>聊剧情</h2>
+        <button id="chatNewIdea" class="ghost chat-new-idea" type="button" title="开始一部新短剧">＋ 新剧</button>
+      </div>
+      <p id="chatHint" class="hint">从一句想法聊起，把人物、冲突和一季主线聊清楚，再整理成可执行方案。</p>
+      <div id="chatQuick" class="chat-quick" aria-label="创作快捷入口">
+        <button class="chat-chip" type="button" data-prompt="我想从零做一部短剧。请先给我 3 个完全不同、适合竖屏短剧的方向，每个方向用一句话说明核心冲突和结尾钩子，然后推荐一个。">从零想一部</button>
+        <button class="chat-chip" type="button" data-prompt="帮我把现在的人物关系做扎实：每个人要什么、怕什么、藏着什么秘密，以及他们彼此之间最危险的关系是什么。">补人物关系</button>
+        <button class="chat-chip" type="button" data-prompt="帮我设计一季主线：核心秘密是什么，分几个阶段揭开，每一阶段主角付出什么代价，最后怎样反转收束。">设计一季主线</button>
+        <button class="chat-chip" type="button" data-prompt="把现在这个故事拆成 12 集短剧大纲。每集要有独立事件、冲突升级和结尾钩子，不要只写调查或关系升温。">拆成 12 集</button>
+      </div>
       <div id="chatMessages" class="chat-messages" role="log" aria-live="polite" aria-label="剧情聊天记录"></div>
+      <div class="chat-plan-bar">
+        <button id="chatPlan" class="primary" type="button" disabled>整理成制作方案</button>
+        <span id="chatPlanHint" class="chat-plan-hint">方向聊清楚后，可一次写入系列、人物和分集计划</span>
+      </div>
       <div class="chat-input">
         <div class="chat-composer">
-          <textarea id="chatText" rows="2" placeholder="聊剧情：人物、冲突、下一集的悬念……"></textarea>
+          <textarea id="chatText" rows="2" placeholder="例如：我想做一部 12 集的都市悬疑短剧，主角是……"></textarea>
           <button id="chatSend" class="chat-send" type="button">发送</button>
         </div>
       </div>
@@ -179,6 +219,40 @@
             <button id="cfSubmit" class="primary" type="submit">保存角色</button>
           </div>
         </form>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="planModal" hidden>
+    <div class="modal plan-modal" role="dialog" aria-modal="true" aria-labelledby="planModalTitle" tabindex="-1">
+      <div class="modal-head">
+        <h2 id="planModalTitle">制作方案</h2>
+        <button id="planClose" class="modal-close" type="button" aria-label="关闭制作方案">×</button>
+      </div>
+      <div class="modal-body">
+        <p id="planLead" class="plan-lead">确认方案后，会写入系列档案、角色和后续分集计划；已生成剧集不会被删除。</p>
+        <div class="plan-form">
+          <label class="full">系列目录名<input id="planProject" maxlength="80" placeholder="例如：雨夜最后一单"></label>
+          <label class="full">剧名<input id="planTitle" maxlength="120"></label>
+          <label class="full">一句话卖点<input id="planLogline" maxlength="300"></label>
+          <label class="full">故事梗概<textarea id="planPremise" rows="5" maxlength="4000"></textarea></label>
+          <label>风格<select id="planStyle"></select></label>
+          <label>分集数<span id="planEpisodeCount" class="plan-stat"></span></label>
+          <label>每集时长（秒）<input id="planEpSeconds" type="number" min="12" max="60" step="6"></label>
+          <label>单镜时长（秒）<input id="planShotSeconds" type="number" min="3" max="10" step="1"></label>
+          <label class="full">画面风格<input id="planVisualStyle" maxlength="600"></label>
+          <label class="full">制作备注<textarea id="planNotes" rows="2" maxlength="1200"></textarea></label>
+        </div>
+        <h3>主要角色</h3>
+        <div id="planCharacters" class="plan-characters"></div>
+        <h3>分集计划</h3>
+        <div id="planArc" class="plan-arc"></div>
+        <p id="planError" class="form-hint" role="status" aria-live="polite"></p>
+        <div class="model-form-actions plan-actions">
+          <button id="planCancel" class="ghost" type="button">取消</button>
+          <button id="planApply" class="ghost" type="button">只应用方案</button>
+          <button id="planApplyGenerate" class="primary" type="button">应用并生成第 1 集</button>
+        </div>
       </div>
     </div>
   </div>

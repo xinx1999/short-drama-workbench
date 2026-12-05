@@ -5,7 +5,9 @@ const fs = require('fs');
 const path = require('path');
 
 const ROOT = path.resolve(__dirname, '..');
-const SERIES_ROOT = path.join(ROOT, '剧集');
+const SERIES_ROOT = process.env.SHORTDRAMA_SERIES_ROOT
+  ? path.resolve(process.env.SHORTDRAMA_SERIES_ROOT)
+  : path.join(ROOT, '剧集');
 const PUBLIC_DIR = path.join(ROOT, 'ui', 'public');
 const PIPELINE = process.env.SHORTDRAMA_PIPELINE
   ? path.resolve(process.env.SHORTDRAMA_PIPELINE)
@@ -185,14 +187,21 @@ function seriesMeta(name) {
     if (isEpisodeComplete(path.join(dir, id))) complete.push(id);
     else incomplete.push(id);
   }
+  const existingIds = new Set(all.map((id) => String(id).toUpperCase()));
   const lastNumber = all.length ? episodeNumber(all[all.length - 1]) : 0;
   const archiveEpisodes = Array.isArray(archive.episodes) ? archive.episodes : [];
+  const plannedEpisodes = Array.isArray(archive.plannedEpisodes) ? archive.plannedEpisodes : [];
+  const seasonPlan =
+    archive.seasonPlan && typeof archive.seasonPlan === 'object' && !Array.isArray(archive.seasonPlan)
+      ? archive.seasonPlan
+      : {};
   const archivedLast = archiveEpisodes.reduce((max, item) => {
     return Math.max(max, episodeNumber(item && item.id));
   }, 0);
   return {
     name,
     title: String(archive.title || name),
+    hasArchive: Boolean(archive.title || archive.premise || archive.style || Array.isArray(archive.episodes)),
     premise: String(archive.premise || ''),
     style: String(archive.style || ''),
     epSeconds: Number(archive.epSeconds) || 0,
@@ -208,6 +217,14 @@ function seriesMeta(name) {
     charactersCount: Array.isArray(archive.characters) ? archive.characters.length : 0,
     assetsCount: Array.isArray(archive.assets) ? archive.assets.length : 0,
     hooksCount: Array.isArray(archive.hooks) ? archive.hooks.length : 0,
+    plannedCount: plannedEpisodes.length,
+    pendingPlannedCount: plannedEpisodes.filter(
+      (item) => item && item.id && !existingIds.has(String(item.id).toUpperCase())
+    ).length,
+    planEpisodeCount: Number(seasonPlan.episodeCount) || 0,
+    planStartEpisode: Number(seasonPlan.startEpisode) || 0,
+    logline: String(seasonPlan.logline || ''),
+    planAppliedAt: String(seasonPlan.appliedAt || ''),
   };
 }
 

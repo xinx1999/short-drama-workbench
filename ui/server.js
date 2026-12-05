@@ -45,6 +45,15 @@ const JOB_LOG_LIMIT = 600;
 const JOB_HISTORY_LIMIT = 120;
 const QUEUE_DIR = path.join(SERIES_ROOT, '.workbench');
 const QUEUE_FILE = path.join(QUEUE_DIR, 'queue.json');
+const DRAFT_CHAT_FILE = path.join(QUEUE_DIR, 'draft-chat.json');
+const STAGES = new Set(['all', 'script', 'assets', 'image', 'video']);
+const STAGE_LABELS = {
+  all: '一键全生成',
+  script: '剧本',
+  assets: '角色 / 资产',
+  image: '图片提示词',
+  video: '视频提示词',
+};
 
 function currentModels() {
   try {
@@ -100,12 +109,25 @@ function seriesInfo(project) {
     characters: Array.isArray(j.characters) ? j.characters : [],
     assets: Array.isArray(j.assets) ? j.assets : [],
     episodes: Array.isArray(j.episodes) ? j.episodes : [],
+    plannedEpisodes: Array.isArray(j.plannedEpisodes) ? j.plannedEpisodes : [],
+    seasonPlan: j.seasonPlan && typeof j.seasonPlan === 'object' && !Array.isArray(j.seasonPlan)
+      ? j.seasonPlan
+      : null,
   };
 }
 
 function episodeFileTime(epDir) {
   let newest = 0;
-  for (const file of ['剧本.md', '图片提示词.md', '视频提示词.md', '校验报告.md', 'manifest.json', '.done']) {
+  for (const file of [
+    '剧本.md',
+    '角色资产.md',
+    '图片提示词.md',
+    '视频提示词.md',
+    '校验报告.md',
+    'manifest.json',
+    '.stage.json',
+    '.done',
+  ]) {
     try {
       newest = Math.max(newest, fs.statSync(path.join(epDir, file)).mtimeMs);
     } catch {
@@ -115,16 +137,42 @@ function episodeFileTime(epDir) {
   return newest;
 }
 
+function episodeStageStatus(epDir) {
+  const exists = (name) => fs.existsSync(path.join(epDir, name));
+  const hasScript = exists('剧本.md');
+  const hasImage = exists('图片提示词.md');
+  const hasVideo = exists('视频提示词.md');
+  const hasAssets = exists('角色资产.md') || hasImage || hasVideo;
+  return {
+    script: hasScript ? 'done' : 'pending',
+    assets: hasAssets ? 'done' : 'pending',
+    image: hasImage ? 'done' : 'pending',
+    video: hasVideo ? 'done' : 'pending',
+  };
+}
+
+function episodeStageMeta(epDir) {
+  const meta = readJsonSafe(path.join(epDir, '.stage.json'));
+  return meta && typeof meta === 'object' && !Array.isArray(meta) ? meta : {};
+}
+
 function episodeSummary(project, id, archiveValue) {
   const epDir = path.join(SERIES_ROOT, project, id);
   const manifest = readJsonSafe(path.join(epDir, 'manifest.json')) || {};
+  const stageMeta = episodeStageMeta(epDir);
   const archive = archiveValue || readJsonSafe(path.join(SERIES_ROOT, project, '系列档案.json')) || {};
   const archived = (Array.isArray(archive.episodes) ? archive.episodes : []).find(
     (item) => item && String(item.id || '') === id
   ) || {};
+  let title = String(manifest.title || stageMeta.title || archived.title || '');
+  if (!title) {
+    const scriptText = readTextSafe(path.join(epDir, '剧本.md'));
+    const match = scriptText.match(/^#\s+EP\d+\s+(.+)$/m);
+    if (match) title = String(match[1] || '').trim();
+  }
   return {
     id,
-    title: String(manifest.title || archived.title || ''),
+    title,
     summary: String(archived.summary || ''),
     duration: Number(manifest.duration) || 0,
     scenes: Number(manifest.scenes) || 0,
@@ -135,35 +183,43 @@ function episodeSummary(project, id, archiveValue) {
     style: String(manifest.style || ''),
     validation: String(manifest.validation || ''),
     complete: cfg.isEpisodeComplete(epDir),
+    stages: episodeStageStatus(epDir),
     mtime: episodeFileTime(epDir),
   };
 }
 
 function listEpisodeSummaries(project) {
   const dir = path.join(SERIES_ROOT, project);
-  if (!fs.existsSync(dir)) return { episodes: [], incomplete: [] };
+  if (!fs.existsSync(dir)) return { episodes: [], incomplete: [], incompleteEpisodes: [] };
   const archive = readJsonSafe(path.join(dir, '系列档案.json')) || {};
   const episodes = [];
   const incomplete = [];
+  const incompleteEpisodes = [];
   for (const id of cfg.listEpisodeDirs(project)) {
     const summary = episodeSummary(project, id, archive);
     if (summary.complete) episodes.push(summary);
-    else incomplete.push(id);
+    else {
+      incomplete.push(id);
+      incompleteEpisodes.push(summary);
+    }
   }
-  return { episodes, incomplete };
+  return { episodes, incomplete, incompleteEpisodes };
 }
 
 function readEpisodeContent(project, ep) {
   const epDir = path.join(SERIES_ROOT, project, ep);
   if (!fs.existsSync(epDir)) return null;
   const summary = episodeSummary(project, ep);
+  const stageMeta = episodeStageMeta(epDir);
   return {
     ...summary,
     script: readTextSafe(path.join(epDir, '剧本.md')),
+    assets: readTextSafe(path.join(epDir, '角色资产.md')),
     image: readTextSafe(path.join(epDir, '图片提示词.md')),
     video: readTextSafe(path.join(epDir, '视频提示词.md')),
     validation: readTextSafe(path.join(epDir, '校验报告.md')),
     manifest: readJsonSafe(path.join(epDir, 'manifest.json')) || {},
+    stageMeta,
   };
 }
 
@@ -201,6 +257,7 @@ function allSeriesSummaries() {
 
 const OUTPUT_DEFS = {
   script: { file: '剧本.md', canonical: 'EN', other: '剧本.zh.md', label: '剧本' },
+  assets: { file: '角色资产.md', canonical: 'ZH', other: '角色资产.en.md', label: '角色 / 资产' },
   image: { file: '图片提示词.md', canonical: 'EN', other: '图片提示词.zh.md', label: '图片提示词' },
   video: { file: '视频提示词.md', canonical: 'EN', other: '视频提示词.zh.md', label: '视频提示词' },
   validation: { file: '校验报告.md', canonical: 'ZH', other: '校验报告.en.md', label: '校验报告' },
@@ -420,6 +477,40 @@ function archiveMarkdown(archive) {
       lines.push('  - 钩子：' + String(episode.hook || ''));
     }
   }
+  const seasonPlan = archive.seasonPlan && typeof archive.seasonPlan === 'object' ? archive.seasonPlan : null;
+  if (seasonPlan && (seasonPlan.logline || seasonPlan.synopsis || seasonPlan.visualStyle)) {
+    lines.push('');
+    lines.push('## 创作方案');
+    if (seasonPlan.logline) lines.push('- 一句话卖点：' + String(seasonPlan.logline));
+    if (seasonPlan.synopsis) lines.push('- 长梗概：' + String(seasonPlan.synopsis));
+    if (seasonPlan.visualStyle) lines.push('- 画面风格：' + String(seasonPlan.visualStyle));
+    if (seasonPlan.notes) lines.push('- 创作备注：' + String(seasonPlan.notes));
+  }
+  const plannedEpisodes = (Array.isArray(archive.plannedEpisodes) ? archive.plannedEpisodes : [])
+    .filter(Boolean)
+    .slice()
+    .sort((left, right) => episodeNumber(left.id) - episodeNumber(right.id));
+  const generatedIds = new Set(
+    (Array.isArray(archive.episodes) ? archive.episodes : [])
+      .filter((item) => item && item.id)
+      .map((item) => String(item.id).toUpperCase())
+  );
+  const pendingPlan = plannedEpisodes.filter((item) => !generatedIds.has(String(item.id).toUpperCase()));
+  if (pendingPlan.length) {
+    lines.push('');
+    lines.push('## 分集计划（待生成）');
+    for (const episode of pendingPlan) {
+      lines.push(
+        '- ' +
+          String(episode.id || '') +
+          ' ' +
+          String(episode.title || '') +
+          '：' +
+          String(episode.summary || '')
+      );
+      if (episode.hook) lines.push('  - 钩子：' + String(episode.hook));
+    }
+  }
   return lines.join('\n') + '\n';
 }
 
@@ -428,6 +519,27 @@ function saveSeriesArchive(project, archive) {
   archive.updatedAt = new Date().toISOString();
   cfg.writeJsonAtomic(path.join(dir, '系列档案.json'), archive);
   cfg.writeTextAtomic(path.join(dir, '系列档案.md'), archiveMarkdown(archive));
+}
+
+// 整集完成后，把已经生成的集从「待生成计划」里摘掉，避免档案和系列库长期挂着已完成的集数。
+function pruneCompletedPlans(project) {
+  if (!project) return false;
+  const archivePath = path.join(SERIES_ROOT, project, '系列档案.json');
+  const archive = readJsonSafe(archivePath);
+  if (!archive || !Array.isArray(archive.plannedEpisodes) || !archive.plannedEpisodes.length) return false;
+  const dir = path.join(SERIES_ROOT, project);
+  const doneIds = new Set(
+    cfg
+      .listEpisodeDirs(project)
+      .filter((id) => cfg.isEpisodeComplete(path.join(dir, id)))
+      .map((id) => String(id).toUpperCase())
+  );
+  if (!doneIds.size) return false;
+  const kept = archive.plannedEpisodes.filter((item) => !item || !doneIds.has(String(item.id || '').toUpperCase()));
+  if (kept.length === archive.plannedEpisodes.length) return false;
+  archive.plannedEpisodes = kept;
+  saveSeriesArchive(project, archive);
+  return true;
 }
 
 function updateCharacter(project, body) {
@@ -542,13 +654,14 @@ function exportSeries(project, tabs) {
   const info = seriesInfo(project);
   const { episodes } = listEpisodeSummaries(project);
   if (!episodes.length) throw httpError(400, '这个系列还没有完整集，暂时不能导出');
-  const allowed = new Set(['script', 'image', 'video', 'validation']);
+  const allowed = new Set(['script', 'assets', 'image', 'video', 'validation']);
   const wanted = new Set((Array.isArray(tabs) ? tabs : []).filter((tab) => allowed.has(tab)));
   if (!wanted.size) {
     for (const tab of allowed) wanted.add(tab);
   }
   const labels = {
     script: '剧本',
+    assets: '角色 / 资产',
     image: '图片提示词',
     video: '视频提示词',
     validation: '校验报告',
@@ -567,7 +680,7 @@ function exportSeries(project, tabs) {
     if (!content) continue;
     lines.push('## ' + episode.id + (episode.title ? ' · ' + episode.title : ''));
     lines.push('');
-    for (const tab of ['script', 'image', 'video', 'validation']) {
+    for (const tab of ['script', 'assets', 'image', 'video', 'validation']) {
       if (!wanted.has(tab)) continue;
       const text = String(content[tab] || '').trim();
       if (!text) continue;
@@ -700,6 +813,7 @@ function importCharacters(project, sourceProject, ids) {
 }
 
 function chatHistoryPath(project) {
+  if (!project) return DRAFT_CHAT_FILE;
   return path.join(SERIES_ROOT, project, '聊天记录.json');
 }
 
@@ -723,6 +837,14 @@ function writeChatHistory(project, messages) {
     messages: list,
   });
   return list;
+}
+
+function clearDraftChat() {
+  try {
+    fs.unlinkSync(DRAFT_CHAT_FILE);
+  } catch {
+    /* 草稿本来就不存在 */
+  }
 }
 
 function episodeNumber(id) {
@@ -844,47 +966,783 @@ function validateRequest(req) {
   return '';
 }
 
-function buildChatPrompt(project, premise, style, messages) {
+function projectProfileConfig(project) {
+  if (!project) return undefined;
   const info = seriesInfo(project);
-  const profile = profileSafe();
+  if (!info.modelProfile) return undefined;
+  try {
+    return modelAdapter.getRawConfigById(info.modelProfile);
+  } catch {
+    return undefined;
+  }
+}
+
+function seriesNextNumber(project) {
+  let max = 0;
+  if (project) {
+    for (const episode of seriesInfo(project).episodes) {
+      max = Math.max(max, episodeNumber(episode.id));
+    }
+    for (const id of cfg.listEpisodeDirs(project)) {
+      max = Math.max(max, episodeNumber(id));
+    }
+  }
+  return max + 1;
+}
+
+function recentPromptMessages(messages, limit, perMessage) {
+  return (Array.isArray(messages) ? messages : [])
+    .filter((item) => item && (item.role === 'user' || item.role === 'assistant') && item.content)
+    .slice(-limit)
+    .map((item) => ({ role: item.role, content: String(item.content).slice(0, perMessage) }));
+}
+
+// 提示词必须留在模型上下文窗口内：按 num_ctx 反推可容纳的字符数，超了就从最旧的对话开始丢。
+const CHARS_PER_TOKEN = 1.6;
+const PROMPT_OVERHEAD_CHARS = 1600;
+
+function promptNumCtx(project) {
+  try {
+    const source = (project ? projectProfileConfig(project) : null) || modelAdapter.getRawActiveConfig();
+    return Number(source && source.options && source.options.num_ctx) || 8192;
+  } catch {
+    return 8192;
+  }
+}
+
+function fitConversation(recent, budgetChars) {
+  const list = (Array.isArray(recent) ? recent : []).map((item) => ({ ...item }));
+  let total = list.reduce((sum, item) => sum + item.content.length + 6, 0);
+  let dropped = 0;
+  while (list.length > 1 && total > budgetChars) {
+    const removed = list.shift();
+    total -= removed.content.length + 6;
+    dropped += 1;
+  }
+  if (list.length && total > budgetChars) {
+    const last = list[list.length - 1];
+    const room = Math.max(200, budgetChars - 8);
+    if (last.content.length > room) {
+      last.content = last.content.slice(0, room);
+    }
+  }
+  return { messages: list, dropped };
+}
+
+function conversationBudget(project, contextChars, outputTokens) {
+  const total = Math.floor(promptNumCtx(project) * CHARS_PER_TOKEN);
+  const reserve = Math.round((Number(outputTokens) || 800) * CHARS_PER_TOKEN);
+  return Math.max(800, total - reserve - PROMPT_OVERHEAD_CHARS - Math.max(0, contextChars));
+}
+
+function seriesPromptContext(project, premise, style) {
+  const info = project ? seriesInfo(project) : {};
   const parts = [];
-  parts.push('You are the story consultant for a short-drama series.');
-  parts.push('Premise: ' + (premise || info.premise || '(not decided yet)'));
-  if (style) parts.push('Style: ' + style);
-  if (info.title) parts.push('Series title: ' + info.title);
-  if (info.state) parts.push('Current story state: ' + info.state);
-  if (info.hooks.length) parts.push('Open hooks: ' + info.hooks.slice(-5).join('; '));
-  if (info.assets.length) {
+  const effectivePremise = String(premise || info.premise || '').trim();
+  const effectiveStyle = String(style || info.style || '').trim();
+  if (info.title) parts.push('系列名：' + info.title);
+  if (effectivePremise) parts.push('当前梗概：' + effectivePremise);
+  if (effectiveStyle) parts.push('当前风格：' + effectiveStyle);
+  if (info.state) parts.push('当前剧情状态：' + info.state);
+  if (Array.isArray(info.hooks) && info.hooks.length) {
+    parts.push('未回收钩子：' + info.hooks.slice(-6).join('；'));
+  }
+  const seasonPlan = info.seasonPlan && typeof info.seasonPlan === 'object' ? info.seasonPlan : null;
+  if (seasonPlan && seasonPlan.logline) parts.push('已有方案卖点：' + seasonPlan.logline);
+  const characters = Array.isArray(info.characters) ? info.characters.filter((item) => item && item.name) : [];
+  if (characters.length) {
     parts.push(
-      'Locked visual assets: ' +
-        info.assets
-          .slice(-20)
-          .map((asset) => asset.id + '=' + asset.facts)
+      '已登记角色：' +
+        characters
+          .slice(0, 12)
+          .map((character) => {
+            const aliases = Array.isArray(character.aliases) && character.aliases.length
+              ? '（' + character.aliases.join('/') + '）'
+              : '';
+            return (
+              character.name +
+              aliases +
+              (character.role ? '：' + character.role : '') +
+              (character.notes ? '；' + character.notes : '')
+            );
+          })
           .join(' | ')
     );
   }
-  if (info.episodes.length) {
+  const episodes = Array.isArray(info.episodes) ? info.episodes : [];
+  if (episodes.length) {
     parts.push(
-      'Recent episodes: ' +
-        info.episodes
+      '已生成剧集：' +
+        episodes
           .slice(-8)
-          .map((episode) => episode.id + ' ' + (episode.title || '') + ': ' + (episode.summary || ''))
+          .map((episode) => episode.id + ' ' + (episode.title || '') + '：' + (episode.summary || ''))
           .join(' | ')
     );
   }
-  parts.push('');
-  parts.push('Conversation:');
-  const recent = (messages || [])
-    .filter((m) => m && (m.role === 'user' || m.role === 'assistant') && m.content)
-    .slice(-10);
-  for (const m of recent) parts.push(m.role + ': ' + String(m.content).slice(0, 400));
+  const planned = Array.isArray(info.plannedEpisodes) ? info.plannedEpisodes : [];
+  if (planned.length) {
+    parts.push(
+      '待生成分集计划：' +
+        planned
+          .slice(0, 4)
+          .map((episode) => episode.id + ' ' + (episode.title || '') + '：' + (episode.summary || ''))
+          .join(' | ')
+    );
+  }
+  return parts.join('\n');
+}
+
+function buildChatPrompt(project, premise, style, messages) {
+  const context = seriesPromptContext(project, premise, style);
+  const budget = conversationBudget(project, context.length, 1400);
+  const fitted = fitConversation(recentPromptMessages(messages, 16, 1200), budget);
+  const parts = [
+    'SHOWRUNNER_TASK',
+    '你正在和用户一起开发一部可制作的竖屏短剧。请直接推进创作，不要只给泛泛建议。',
+    '',
+    context || '当前还没有系列，请帮用户从零建立故事、人物和一季主线。',
+    '',
+    '对话记录：',
+  ];
+  if (fitted.dropped) {
+    parts.push('（更早的 ' + fitted.dropped + ' 条对话超出模型上下文，已省略）');
+  }
+  for (const message of fitted.messages) {
+    parts.push((message.role === 'user' ? '用户：' : '你：') + message.content);
+  }
   parts.push('');
   parts.push(
-    'Reply to the last user message in 1-3 short paragraphs. ' +
-      (profile.label ? '' : '') +
-      'Never restart the story; keep characters and facts consistent with the series state. If the user asks for plot ideas, propose concrete next-episode directions.'
+    '回复要求：' +
+      '用简体中文（除非用户明确要求其他语言）。' +
+      '针对最后一条用户消息给出具体、可拍摄的内容：明确人物选择、冲突升级、场景/道具和下一集钩子。' +
+      '如果用户还在探索，给 2-3 个不同方向并推荐一个；如果信息不足，最多问 1-2 个关键问题，其余用设定补足。' +
+      '不要重启故事，不要改动已生成剧集或已登记角色的事实。' +
+      '当方向已经足够清楚时，在结尾提醒用户点击「整理成制作方案」。'
   );
   return parts.join('\n');
+}
+
+const PLAN_ROLE_LABEL =
+  /^(?:THE\s+)?(?:LEAD|CLERK|MANAGER|RIDER|WITNESS|PROTAGONIST|ANTAGONIST|GUARD|DOCTOR|NURSE|OFFICER|POLICE|SECURITY|STRANGER|CUSTOMER|BOSS|FATHER|MOTHER|SON|DAUGHTER|HUSBAND|WIFE|NARRATOR|VOICE|MAN|WOMAN|BOY|GIRL|主角|反派|店员|经理|老板|见证人|骑手|保安|医生|护士|警察|陌生人|顾客|旁白|男人|女人|男孩|女孩)$/i;
+
+function inferPlanEpisodeCount(messages, fallback) {
+  const list = Array.isArray(messages) ? messages.slice().reverse() : [];
+  for (const message of list) {
+    if (!message || message.role !== 'user' || !message.content) continue;
+    const match = String(message.content).match(/(\d{1,2})\s*(?:集|episodes?)/i);
+    if (match) return Math.max(3, Math.min(30, Number(match[1]) || fallback));
+  }
+  return fallback;
+}
+
+function buildPlanPrompt(project, premise, style, messages, options = {}) {
+  const info = project ? seriesInfo(project) : {};
+  const startEpisode = Math.max(1, Number(options.startEpisode) || seriesNextNumber(project));
+  const episodeCount = Math.max(3, Math.min(30, Number(options.episodeCount) || 12));
+  const context = seriesPromptContext(project, premise, style);
+  const outputTokens = Math.min(7000, Math.max(2200, episodeCount * 240));
+  const budget = conversationBudget(project, context.length, outputTokens);
+  const fitted = fitConversation(recentPromptMessages(messages, 28, 1400), budget);
+  const styles = STYLES.join('、');
+  const existingEpisodes = Array.isArray(info.episodes) ? info.episodes.length : 0;
+  const parts = [
+    'CHAT_PLAN_TASK',
+    '把下面的创作对话整理成一部可以直接制作的短剧方案。',
+    '',
+    context || '这是一个从零开始的新短剧项目。',
+    '',
+    '创作对话：',
+  ];
+  if (fitted.dropped) {
+    parts.push('（更早的 ' + fitted.dropped + ' 条对话超出模型上下文已省略，请优先按最近的讨论与已有档案整理）');
+  }
+  for (const message of fitted.messages) {
+    parts.push((message.role === 'user' ? '用户：' : '编剧：') + message.content);
+  }
+  parts.push('');
+  parts.push('已生成集数：' + existingEpisodes);
+  parts.push('本方案从 EP' + String(startEpisode).padStart(3, '0') + ' 开始，计划 ' + episodeCount + ' 集。');
+  parts.push('');
+  parts.push('只输出一个 JSON 对象，不要 Markdown 围栏、解释、注释或前后缀。JSON 结构必须是：');
+  parts.push(
+    JSON.stringify(
+      {
+        title: '剧名',
+        logline: '一句话卖点',
+        premise: '2-4 句可直接交给编剧模型的故事梗概',
+        synopsis: '更完整的一段故事梗概',
+        style: '风格，优先从：' + styles + ' 中选择',
+        episodeCount: episodeCount,
+        epSeconds: Number(info.epSeconds) || DEFAULTS.epSeconds,
+        shotSeconds: Number(info.shotSeconds) || DEFAULTS.shotSeconds,
+        startingState: '第 1 集开始前的具体局面；已有剧集时写当前局面',
+        visualStyle: '画面风格、色彩、镜头和声音方向',
+        notes: '制作备注或需要用户确认的点',
+        characters: [
+          {
+            name: 'LIN',
+            displayName: '林默',
+            aliases: ['阿默', '外卖员'],
+            role: '主角 / 外卖员',
+            gender: 'male',
+            age: '28',
+            build: '清瘦',
+            hair: '黑色短发',
+            wardrobe: '深色雨衣和外卖制服',
+            voice: '低沉略沙哑',
+            notes: '左眉有一道浅疤；核心欲望和秘密',
+          },
+        ],
+        seasonArc: [
+          {
+            episode: startEpisode,
+            title: '本集标题',
+            summary: '本集实际发生的事，1-2 句',
+            hook: '本集结尾留下的钩子',
+          },
+        ],
+      },
+      null,
+      2
+    )
+  );
+  parts.push('');
+  parts.push('硬性要求：');
+  parts.push(
+    '- title、logline、premise、synopsis、visualStyle、notes、角色描述和 seasonArc 全部用简体中文。' +
+      '- characters 的 name 必须是 2-16 位大写英文或拼音短名，用于剧本对白（例如 LIN、ZHOU、LIN MO）；displayName 才是中文名。' +
+      '- 主要角色 3-6 个，每个都要有独立欲望、秘密和人物关系；已有系列必须复用已登记角色，不要改名字。'
+  );
+  parts.push(
+    '- seasonArc 必须正好 ' +
+      episodeCount +
+      ' 项，episode 从 ' +
+      startEpisode +
+      ' 连续编号到 ' +
+      (startEpisode + episodeCount - 1) +
+      '；每项都要有 title、summary、hook。'
+  );
+  parts.push(
+    '- 每集都要有明确事件和结尾钩子，不能只写“继续调查”“关系升温”这类空话；整季要有升级、反转和收束。'
+  );
+  parts.push(
+    '- epSeconds 和 shotSeconds 必须满足工作台限制：每集 12-60 秒、单镜 3-10 秒，且按 2-6 场计算时长不能偏差太大。'
+  );
+  parts.push('- JSON 字符串内不要出现未转义的换行；输出必须能被 JSON.parse 直接解析。');
+  return parts.join('\n');
+}
+
+function extractJsonObject(text) {
+  let value = String(text || '').replace(/^\uFEFF/, '').trim();
+  value = value.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+  const start = value.indexOf('{');
+  if (start < 0) return '';
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let index = start; index < value.length; index += 1) {
+    const char = value[index];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (char === '\\') escaped = true;
+      else if (char === '"') inString = false;
+      continue;
+    }
+    if (char === '"') {
+      inString = true;
+      continue;
+    }
+    if (char === '{') depth += 1;
+    else if (char === '}') {
+      depth -= 1;
+      if (depth === 0) return value.slice(start, index + 1);
+    }
+  }
+  const end = value.lastIndexOf('}');
+  return end > start ? value.slice(start, end + 1) : '';
+}
+
+function parsePlanJson(raw) {
+  const json = extractJsonObject(raw);
+  if (!json) throw new Error('模型没有返回 JSON 对象');
+  try {
+    return JSON.parse(json);
+  } catch {
+    const repaired = json
+      .replace(/,\s*([}\]])/g, '$1')
+      .replace(/[\u201c\u201d]/g, '"');
+    try {
+      return JSON.parse(repaired);
+    } catch (error) {
+      throw new Error('JSON 解析失败：' + error.message);
+    }
+  }
+}
+
+function normalizePlanGender(value) {
+  const text = String(value || '').trim().toLowerCase();
+  if (/^(?:m|male|man| mascul|男|男性|男人)/.test(text)) return 'male';
+  if (/^(?:f|female|woman|femin|女|女性|女人)/.test(text)) return 'female';
+  return cleanCharacterField(value, 40);
+}
+
+function normalizePlanCastName(value, index, used) {
+  const original = cleanCharacterField(value, 80);
+  let candidate = original
+    .normalize('NFKD')
+    .replace(/[^\x00-\x7F]/g, '')
+    .toUpperCase()
+    .replace(/[^A-Z0-9 _-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const asciiUsable = /^[A-Z][A-Z0-9 _-]{0,30}$/.test(candidate) && !PLAN_ROLE_LABEL.test(candidate);
+  // 模型只给中文名时保留中文名：校验器允许 1-12 个汉字的说话人。
+  // 退化成 CHAR-1 会让资产 ID 变成 IMG-CHAR-CHAR-1，被校验器判模板词，整集无法发布。
+  const cjkUsable = /^[一-鿿]{1,12}$/.test(original) && !PLAN_ROLE_LABEL.test(original);
+  if (cjkUsable && !asciiUsable) {
+    candidate = original;
+  } else if (!asciiUsable && !cjkUsable) {
+    const seed = original || 'character-' + (index + 1);
+    candidate = 'C' + crypto.createHash('sha1').update(seed).digest('hex').slice(0, 8).toUpperCase();
+  }
+  let unique = candidate;
+  let suffix = 2;
+  while (used.has(unique)) {
+    if (/^[一-鿿]{1,12}$/.test(candidate)) {
+      // 中文名加后缀会破坏说话人格式，改用哈希形式保证仍是合法 ID
+      unique = 'C' + crypto.createHash('sha1').update(candidate + '#' + suffix).digest('hex').slice(0, 8).toUpperCase();
+      if (!used.has(unique)) break;
+    } else {
+      unique = candidate + '-' + suffix;
+    }
+    suffix += 1;
+  }
+  used.add(unique);
+  return { name: unique, original };
+}
+
+function normalizePlanCharacters(rawCharacters) {
+  const list = Array.isArray(rawCharacters) ? rawCharacters : [];
+  const used = new Set();
+  const seen = new Set();
+  const characters = [];
+  for (let index = 0; index < list.length && characters.length < 12; index += 1) {
+    const item = list[index];
+    if (!item || typeof item !== 'object') continue;
+    const displayName = cleanCharacterField(
+      item.displayName || item.cn || item.chineseName || item.name,
+      80
+    );
+    const original = cleanCharacterField(item.name || displayName, 80);
+    if (!displayName && !original) continue;
+    const named = normalizePlanCastName(original || displayName, index, used);
+    const aliases = characterAliases(item.aliases).filter(
+      (alias) => alias !== named.name && alias !== displayName
+    );
+    if (displayName && displayName !== named.name && !aliases.includes(displayName)) {
+      aliases.push(displayName);
+    }
+    if (named.original && named.original !== named.name && !aliases.includes(named.original)) {
+      aliases.push(named.original);
+    }
+    const key = characterKey(displayName || named.name);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const noteBits = [];
+    if (item.notes) noteBits.push(cleanCharacterField(item.notes, 500));
+    if (item.relationship) noteBits.push('关系：' + cleanCharacterField(item.relationship, 240));
+    if (item.secret) noteBits.push('秘密：' + cleanCharacterField(item.secret, 240));
+    characters.push({
+      name: named.name,
+      displayName: displayName || named.name,
+      aliases,
+      role: cleanCharacterField(item.role || item.identity || '', 120),
+      gender: normalizePlanGender(item.gender),
+      age: cleanCharacterField(item.age, 40),
+      build: cleanCharacterField(item.build, 120),
+      hair: cleanCharacterField(item.hair, 160),
+      wardrobe: cleanCharacterField(item.wardrobe, 300),
+      voice: cleanCharacterField(item.voice, 120),
+      notes: noteBits.filter(Boolean).join('；').slice(0, 800),
+    });
+  }
+  return characters;
+}
+
+function normalizePlanBeats(value) {
+  if (Array.isArray(value)) {
+    return value.map((item) => cleanTextValue(item, 300)).filter(Boolean).slice(0, 8);
+  }
+  if (typeof value === 'string' && value.trim()) {
+    return value
+      .split(/[\n；;]+/)
+      .map((item) => cleanTextValue(item, 300))
+      .filter(Boolean)
+      .slice(0, 8);
+  }
+  return [];
+}
+
+function normalizePlanEpisodes(rawEpisodes, startEpisode, characters) {
+  const list = Array.isArray(rawEpisodes)
+    ? rawEpisodes
+    : rawEpisodes && typeof rawEpisodes === 'object'
+    ? Object.values(rawEpisodes)
+    : [];
+  const nameMap = new Map();
+  for (const character of characters) {
+    for (const value of [character.name, character.displayName, ...(character.aliases || [])]) {
+      const key = characterKey(value);
+      if (key) nameMap.set(key, character.name);
+    }
+  }
+  const mapped = [];
+  list.forEach((item, index) => {
+    if (!item || typeof item !== 'object') return;
+    const explicitText = String(item.episode || item.number || item.id || '').replace(/[^\d]/g, '');
+    const explicit = Number(explicitText);
+    const number = Number.isFinite(explicit) && explicit > 0 ? explicit : startEpisode + index;
+    const cast = [];
+    const rawCast = Array.isArray(item.cast)
+      ? item.cast
+      : typeof item.cast === 'string'
+      ? item.cast.split(/[,，、;；/]+/)
+      : [];
+    for (const name of rawCast) {
+      const key = characterKey(name);
+      if (key && nameMap.has(key) && !cast.includes(nameMap.get(key))) cast.push(nameMap.get(key));
+    }
+    mapped.push({
+      number,
+      title: cleanTextValue(item.title || item.name || '', 100),
+      summary: cleanTextValue(item.summary || item.synopsis || item.description || '', 900),
+      hook: cleanTextValue(item.hook || item.cliffhanger || '', 300),
+      beats: normalizePlanBeats(item.beats || item.keyBeats),
+      cast: cast.slice(0, 5),
+      locations: (Array.isArray(item.locations) ? item.locations : [])
+        .map((value) => cleanTextValue(value, 80))
+        .filter(Boolean)
+        .slice(0, 6),
+      props: (Array.isArray(item.props) ? item.props : [])
+        .map((value) => cleanTextValue(value, 80))
+        .filter(Boolean)
+        .slice(0, 6),
+    });
+  });
+  mapped.sort((left, right) => left.number - right.number);
+  if (startEpisode > 1 && mapped.length && mapped.every((item) => item.number < startEpisode)) {
+    const shift = startEpisode - 1;
+    for (const item of mapped) item.number += shift;
+  }
+  const used = new Set();
+  const episodes = [];
+  for (const item of mapped) {
+    let number = Math.max(1, Math.min(9999, Math.round(item.number)));
+    while (used.has(number)) number += 1;
+    used.add(number);
+    episodes.push({
+      id: cfg.episodeId(number),
+      episode: number,
+      title: item.title || '第 ' + number + ' 集',
+      summary: item.summary,
+      hook: item.hook,
+      beats: item.beats,
+      cast: item.cast,
+      locations: item.locations,
+      props: item.props,
+    });
+  }
+  return episodes;
+}
+
+function normalizeChatPlan(raw, options = {}) {
+  const source = raw && typeof raw === 'object' ? raw : {};
+  const startEpisode = Math.max(1, Number(options.startEpisode) || 1);
+  const fallbackPremise = cleanTextValue(options.premise || '', 4000);
+  const title =
+    cleanTextValue(source.title || source.name || source.seriesTitle || '', 120) ||
+    '未命名短剧';
+  const logline = cleanTextValue(
+    source.logline || source.tagline || source.oneLine || '',
+    300
+  );
+  const synopsis = cleanTextValue(
+    source.synopsis || source.longSynopsis || source.story || '',
+    4000
+  );
+  const premise =
+    cleanTextValue(source.premise || source.storyPremise || '', 4000) ||
+    synopsis ||
+    logline ||
+    fallbackPremise;
+  const style =
+    cleanTextValue(source.style || source.genre || options.style || '', 80) ||
+    cleanTextValue(options.style || '', 80) ||
+    '都市现实';
+  const durations = cfg.validateDurations(
+    source.epSeconds === undefined ? options.epSeconds : source.epSeconds,
+    source.shotSeconds === undefined ? options.shotSeconds : source.shotSeconds
+  );
+  const epSeconds = durations.ok
+    ? durations.epSeconds
+    : Number(options.epSeconds) || DEFAULTS.epSeconds;
+  const shotSeconds = durations.ok
+    ? durations.shotSeconds
+    : Number(options.shotSeconds) || DEFAULTS.shotSeconds;
+  const characters = normalizePlanCharacters(source.characters || source.castList);
+  let seasonArc = normalizePlanEpisodes(
+    source.seasonArc || source.episodes || source.outline,
+    startEpisode,
+    characters
+  );
+  if (!seasonArc.length) {
+    seasonArc = [
+      {
+        id: cfg.episodeId(startEpisode),
+        episode: startEpisode,
+        title,
+        summary: synopsis || premise || '待细化',
+        hook: '',
+        beats: [],
+        cast: characters.slice(0, 4).map((character) => character.name),
+        locations: [],
+        props: [],
+      },
+    ];
+  }
+  let episodeCount = Math.max(
+    1,
+    Math.min(30, Number(source.episodeCount || source.episodesCount || source.count) || seasonArc.length)
+  );
+  if (seasonArc.length > episodeCount) episodeCount = seasonArc.length;
+  const endEpisode = startEpisode + episodeCount - 1;
+  seasonArc = seasonArc.filter(
+    (episode) => episode.episode >= startEpisode && episode.episode <= endEpisode
+  );
+  if (!seasonArc.length) {
+    seasonArc = normalizePlanEpisodes(
+      [{ episode: startEpisode, title, summary: synopsis || premise, hook: '' }],
+      startEpisode,
+      characters
+    );
+    episodeCount = 1;
+  }
+  return {
+    title,
+    logline,
+    premise,
+    synopsis: synopsis || premise,
+    style,
+    episodeCount,
+    epSeconds,
+    shotSeconds,
+    startingState: cleanTextValue(
+      source.startingState || source.initialState || source.openingState || '',
+      1000
+    ),
+    visualStyle: cleanTextValue(
+      source.visualStyle || source.look || source.visual || '',
+      600
+    ),
+    notes: cleanTextValue(source.notes || source.productionNotes || '', 1200),
+    characters,
+    seasonArc,
+    startEpisode,
+  };
+}
+
+function suggestProjectName(title, preferred) {
+  const preferredValue = cfg.safeProject(preferred);
+  if (preferredValue) return preferredValue;
+  let base = String(title || '新短剧')
+    .replace(/[\\/:*?"<>|]/g, '·')
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/[. ]+$/g, '')
+    .trim()
+    .slice(0, 80);
+  if (!base) base = '新短剧';
+  const existing = new Set(cfg.listProjects());
+  let candidate = base;
+  let suffix = 2;
+  while (existing.has(candidate)) {
+    candidate = (base.slice(0, 74).replace(/[. ]+$/g, '') + '-' + suffix).slice(0, 80);
+    suffix += 1;
+  }
+  return cfg.safeProject(candidate) || '新短剧';
+}
+
+async function generateChatPlan(project, premise, style, messages, options = {}) {
+  const startEpisode = Math.max(
+    1,
+    Number(options.startEpisode) || seriesNextNumber(project)
+  );
+  const episodeCount = Math.max(
+    3,
+    Math.min(
+      30,
+      Number(options.episodeCount) || inferPlanEpisodeCount(messages, 12)
+    )
+  );
+  const basePrompt = buildPlanPrompt(project, premise, style, messages, {
+    startEpisode,
+    episodeCount,
+  });
+  const info = project ? seriesInfo(project) : {};
+  const budget = Math.min(7000, Math.max(2200, episodeCount * 240));
+  const profileConfig = projectProfileConfig(project);
+  let raw = '';
+  let lastError = null;
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    const prompt =
+      attempt === 1
+        ? basePrompt
+        : basePrompt +
+          '\n\n上一次输出无法解析为 JSON。请只输出一个合法 JSON 对象，不要任何解释。\n上一次输出（截断）：\n' +
+          raw.slice(0, 6000);
+    try {
+      raw = await modelAdapter.chat('planner', prompt, budget, profileConfig, 420000);
+      const parsed = parsePlanJson(raw);
+      return normalizeChatPlan(parsed, {
+        startEpisode,
+        episodeCount,
+        premise: premise || info.premise || '',
+        style: style || info.style || '',
+        epSeconds: info.epSeconds,
+        shotSeconds: info.shotSeconds,
+      });
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw httpError(
+    502,
+    '模型没有返回可解析的制作方案：' +
+      (lastError && lastError.message ? lastError.message : '未知错误') +
+      '。可以再聊两句，或换一个更擅长 JSON 的模型。'
+  );
+}
+
+function mergePlanCharacters(archive, characters) {
+  if (!Array.isArray(archive.characters)) archive.characters = [];
+  for (const character of characters) {
+    const existing = archive.characters.find((item) => {
+      if (!item) return false;
+      for (const value of [
+        item.name,
+        ...(Array.isArray(item.aliases) ? item.aliases : []),
+        ...(Array.isArray(item.displayNames) ? item.displayNames : []),
+      ]) {
+        if (characterKey(value) === characterKey(character.name)) return true;
+        if (characterKey(value) === characterKey(character.displayName)) return true;
+      }
+      return false;
+    });
+    if (existing) {
+      if (character.displayName) existing.displayName = character.displayName;
+      existing.role = character.role || existing.role || '';
+      existing.gender = character.gender || existing.gender || '';
+      existing.age = character.age || existing.age || '';
+      existing.build = character.build || existing.build || '';
+      existing.hair = character.hair || existing.hair || '';
+      existing.wardrobe = character.wardrobe || existing.wardrobe || '';
+      existing.voice = character.voice || existing.voice || '';
+      existing.notes = character.notes || existing.notes || '';
+      const aliases = characterAliases(existing.aliases);
+      for (const alias of character.aliases || []) {
+        if (alias && !aliases.includes(alias)) aliases.push(alias);
+      }
+      if (character.displayName && character.displayName !== existing.name && !aliases.includes(character.displayName)) {
+        aliases.push(character.displayName);
+      }
+      existing.aliases = aliases;
+      continue;
+    }
+    const clone = {
+      id: makeCharacterId(archive, character.name),
+      name: character.name,
+      displayName: character.displayName || character.name,
+      aliases: characterAliases(character.aliases),
+      role: character.role || '',
+      gender: character.gender || '',
+      age: character.age || '',
+      build: character.build || '',
+      hair: character.hair || '',
+      wardrobe: character.wardrobe || '',
+      voice: character.voice || '',
+      notes: character.notes || '',
+      assetId: '',
+      firstEp: '',
+      lastEp: '',
+    };
+    archive.characters.push(clone);
+  }
+}
+
+function applyPlanToProject(project, plan, options = {}) {
+  const dir = path.join(SERIES_ROOT, project);
+  const archivePath = path.join(dir, '系列档案.json');
+  const existed = fs.existsSync(archivePath);
+  cfg.ensureDir(dir);
+  let archive = readJsonSafe(archivePath);
+  if (!archive || typeof archive !== 'object' || Array.isArray(archive)) {
+    archive = {
+      version: 1,
+      title: project,
+      premise: '',
+      style: '',
+      epSeconds: DEFAULTS.epSeconds,
+      shotSeconds: DEFAULTS.shotSeconds,
+      initialState: 'Series start.',
+      state: 'Series start.',
+      hooks: [],
+      characters: [],
+      assets: [],
+      episodes: [],
+      plannedEpisodes: [],
+      seasonPlan: null,
+      modelProfile: '',
+    };
+  }
+  const hasGenerated = Array.isArray(archive.episodes) && archive.episodes.length > 0;
+  archive.title = cleanTextValue(plan.title || archive.title || project, 120) || project;
+  archive.premise = cleanTextValue(plan.premise || archive.premise || '', 4000);
+  archive.style = cleanTextValue(plan.style || archive.style || '', 120);
+  archive.epSeconds = plan.epSeconds;
+  archive.shotSeconds = plan.shotSeconds;
+  if (!hasGenerated && plan.startingState) {
+    archive.initialState = plan.startingState;
+    archive.state = plan.startingState;
+  }
+  archive.seasonPlan = {
+    version: 1,
+    logline: plan.logline || '',
+    synopsis: plan.synopsis || plan.premise || '',
+    visualStyle: plan.visualStyle || '',
+    notes: plan.notes || '',
+    episodeCount: plan.episodeCount,
+    startEpisode: plan.startEpisode,
+    source: 'chat',
+    appliedAt: new Date().toISOString(),
+  };
+  archive.plannedEpisodes = (Array.isArray(plan.seasonArc) ? plan.seasonArc : []).map((episode) => ({
+    id: episode.id,
+    title: episode.title || '',
+    summary: episode.summary || '',
+    hook: episode.hook || '',
+    beats: Array.isArray(episode.beats) ? episode.beats : [],
+    cast: Array.isArray(episode.cast) ? episode.cast : [],
+    locations: Array.isArray(episode.locations) ? episode.locations : [],
+    props: Array.isArray(episode.props) ? episode.props : [],
+  }));
+  mergePlanCharacters(archive, Array.isArray(plan.characters) ? plan.characters : []);
+  saveSeriesArchive(project, archive);
+  return {
+    created: !existed,
+    archive: seriesInfo(project),
+    summary: seriesSummary(project),
+    markdown: readTextSafe(path.join(dir, '系列档案.md')),
+  };
 }
 
 function allJobs() {
@@ -908,6 +1766,8 @@ function jobSummary(job) {
     batchSize: Number(job.batchSize) || 1,
     project: job.project,
     mode: job.mode || '',
+    stage: job.stage || 'all',
+    stageLabel: STAGE_LABELS[job.stage] || STAGE_LABELS.all,
     ep: job.ep || '',
     startEp: job.startEp || '',
     status: job.status,
@@ -936,6 +1796,80 @@ function episodeIsRunning(project, ep) {
       job.status === 'running' &&
       (!ep || !job.ep || job.ep === ep || job.startEp === ep)
   );
+}
+
+function episodeStagePrerequisite(project, ep, stage) {
+  if (!['assets', 'image', 'video'].includes(stage)) return '';
+  if (!ep) return '这个阶段必须指定要处理的集数';
+  const epDir = path.join(SERIES_ROOT, project, ep);
+  if (!fs.existsSync(epDir)) return '这一集还不存在，请先生成剧本';
+  const has = (name) => fs.existsSync(path.join(epDir, name));
+  if (!has('剧本.md')) return '请先生成剧本';
+  if (stage === 'assets') return '';
+  if (!has('角色资产.md') && !has('图片提示词.md') && !has('视频提示词.md')) {
+    return '请先生成角色 / 资产';
+  }
+  if (stage === 'image') return '';
+  if (!has('图片提示词.md')) return '请先生成图片提示词';
+  return '';
+}
+
+function removeEpisodeFiles(epDir, names) {
+  for (const name of names) {
+    try {
+      fs.unlinkSync(path.join(epDir, name));
+    } catch {
+      /* 文件不存在时无需处理 */
+    }
+  }
+}
+
+function invalidateEpisodeAfterEdit(project, ep, file) {
+  const epDir = path.join(SERIES_ROOT, project, ep);
+  if (!fs.existsSync(epDir)) return;
+  if (file === '剧本.md') {
+    removeEpisodeFiles(epDir, [
+      '剧本.zh.md',
+      '剧本.en.md',
+      '角色资产.md',
+      '角色资产.zh.md',
+      '角色资产.en.md',
+      '图片提示词.md',
+      '图片提示词.zh.md',
+      '图片提示词.en.md',
+      '视频提示词.md',
+      '视频提示词.zh.md',
+      '视频提示词.en.md',
+      '校验报告.md',
+      '校验报告.en.md',
+      'manifest.json',
+      '.stage.json',
+      '.done',
+    ]);
+  } else if (file === '图片提示词.md') {
+    removeEpisodeFiles(epDir, [
+      '图片提示词.zh.md',
+      '图片提示词.en.md',
+      '视频提示词.md',
+      '视频提示词.zh.md',
+      '视频提示词.en.md',
+      '校验报告.md',
+      '校验报告.en.md',
+      'manifest.json',
+      '.stage.json',
+      '.done',
+    ]);
+  } else if (file === '视频提示词.md') {
+    removeEpisodeFiles(epDir, [
+      '视频提示词.zh.md',
+      '视频提示词.en.md',
+      '校验报告.md',
+      '校验报告.en.md',
+      'manifest.json',
+      '.stage.json',
+      '.done',
+    ]);
+  }
 }
 
 function appendRunLine(raw) {
@@ -1000,6 +1934,7 @@ function jobToPersist(job) {
     attempt: Number(job.attempt) || 0,
     project: job.project,
     mode: job.mode || '',
+    stage: job.stage || 'all',
     startEp: job.startEp || '',
     premise: job.premise || '',
     style: job.style || '',
@@ -1101,6 +2036,7 @@ function createJob(params) {
     attempt: 0,
     project: params.project,
     mode: params.mode || 'next',
+    stage: STAGES.has(String(params.stage || '')) ? String(params.stage) : 'all',
     startEp: params.startEp || '',
     premise: params.premise || '',
     style: params.style || '',
@@ -1139,6 +2075,7 @@ function enqueueEpisodes(checked, options = {}) {
       createJob({
         project: checked.project,
         mode: checked.mode || (checked.startEp ? 'rerun' : 'next'),
+        stage: options.stage || checked.stage || 'all',
         startEp: index === 0 ? checked.startEp || '' : '',
         premise: checked.premise,
         style: checked.style,
@@ -1206,6 +2143,13 @@ function finishJob(job, { ok, exitCode, message, canceled }) {
   run.active = false;
   appendRunLine(ok ? '[done] 生成完成 ' + (job.ep || '') : '[err] ' + (job.message || '生成失败'));
   persistQueue();
+  if (ok && ['all', 'video'].includes(String(job.stage || 'all'))) {
+    try {
+      pruneCompletedPlans(job.project);
+    } catch {
+      /* 计划清理失败不影响任务结果 */
+    }
+  }
 
   if (!ok && !canceled && job.status === 'error' && job.attempt < job.maxRetries) {
     job.attempt += 1;
@@ -1314,6 +2258,7 @@ function pumpQueue() {
     '[job] 开始 ' +
       job.project +
       (job.startEp ? ' / ' + job.startEp : ' / 下一集') +
+      ' / ' + (STAGE_LABELS[job.stage] || STAGE_LABELS.all) +
       (job.batchSize > 1 ? '（' + job.batchIndex + '/' + job.batchSize + '）' : '')
   );
 
@@ -1392,6 +2337,7 @@ function startEpisode(job) {
   if (job.style) args.push('-Style', String(job.style));
   if (job.startEp) args.push('-StartEP', String(job.startEp));
   if (job.modelProfile) args.push('-ModelProfile', String(job.modelProfile));
+  args.push('-Stage', String(job.stage || 'all'));
 
   const child = spawn(PS_EXE, args, { cwd: ROOT, windowsHide: true });
   job.child = child;
@@ -1439,6 +2385,8 @@ function progressPayload() {
     batchId: active ? active.batchId : '',
     ep: view ? view.ep : '',
     project: view ? view.project : '',
+    stage: view ? view.stage || 'all' : '',
+    stageLabel: view ? STAGE_LABELS[view.stage] || STAGE_LABELS.all : '',
     resultOk: view ? view.ok : null,
     exitCode: view ? view.exitCode : null,
     message: view ? view.message : '',
@@ -1619,11 +2567,13 @@ const server = http.createServer(async (req, res) => {
       const series = allSeriesSummaries();
       const projects = series.map((item) => item.name);
       const profile = profileSafe();
+      // 默认选中第一个已建档案的系列，避免每次打开都落在只有聊天记录的空壳系列上
+      const archivedSeries = series.find((item) => item.hasArchive);
       return sendJson(res, 200, {
         ok: true,
         projects,
         series,
-        defaultProject: projects[0] || '',
+        defaultProject: (archivedSeries ? archivedSeries.name : projects[0]) || '',
         styles: STYLES,
         defaults: DEFAULTS,
         models: currentModels(),
@@ -1657,6 +2607,7 @@ const server = http.createServer(async (req, res) => {
         archive: readTextSafe(path.join(dir, '系列档案.md')),
         episodes: summary.episodes,
         incomplete: summary.incomplete,
+        incompleteEpisodes: summary.incompleteEpisodes,
         chat: readChatHistory(project),
         jobs: projectJobs(project)
           .sort((left, right) => (right.createdAt || 0) - (left.createdAt || 0))
@@ -1702,16 +2653,20 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'GET' && p === '/api/chat-history') {
-      const project = cfg.safeProject(url.searchParams.get('project'));
-      if (!project) return sendJson(res, 400, { ok: false, error: '缺少合法的 project' });
+      const projectRaw = String(url.searchParams.get('project') || '').trim();
+      const project = projectRaw ? cfg.safeProject(projectRaw) : '';
+      if (projectRaw && !project) return sendJson(res, 400, { ok: false, error: '项目名不合法' });
       return sendJson(res, 200, { ok: true, messages: readChatHistory(project) });
     }
 
     if (req.method === 'PUT' && p === '/api/chat-history') {
       const body = await readBody(req);
-      const project = cfg.safeProject(body.project);
-      if (!project) return sendJson(res, 400, { ok: false, error: '缺少合法的 project' });
-      if (!fs.existsSync(cfg.seriesDir(project))) {
+      const projectRaw = String(body.project || '').trim();
+      const project = projectRaw ? cfg.safeProject(projectRaw) : '';
+      if (projectRaw && !project) {
+        return sendJson(res, 400, { ok: false, error: '项目名不合法' });
+      }
+      if (project && !fs.existsSync(cfg.seriesDir(project))) {
         return sendJson(res, 404, { ok: false, error: '这个系列还不存在' });
       }
       const messages = writeChatHistory(project, body.messages);
@@ -1802,8 +2757,14 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'POST' && p === '/api/chat') {
       const body = await readBody(req);
-      const project = cfg.safeProject(body.project);
-      if (String(body.project || '').trim() && !project) {
+      const projectRaw = String(body.project || '').trim();
+      // 系列还没创建时按草稿存，避免聊天凭空建出只有聊天记录的「空壳系列」
+      const safeProject = projectRaw ? cfg.safeProject(projectRaw) : '';
+      let project = safeProject;
+      if (project && !fs.existsSync(cfg.seriesDir(project))) {
+        project = '';
+      }
+      if (projectRaw && !safeProject) {
         return sendJson(res, 400, { ok: false, error: '项目名不合法' });
       }
       const premise = String(body.premise || '');
@@ -1811,29 +2772,132 @@ const server = http.createServer(async (req, res) => {
       const messages = Array.isArray(body.messages) ? body.messages : [];
       if (!messages.length) return sendJson(res, 400, { ok: false, error: '消息为空' });
       const prompt = buildChatPrompt(project, premise, style, messages);
-      let profileConfig;
-      if (project) {
-        const info = seriesInfo(project);
-        if (info.modelProfile) {
-          try {
-            profileConfig = modelAdapter.getRawConfigById(info.modelProfile);
-          } catch {
-            /* 系列模型不可用时回退到全局模型 */
-          }
-        }
-      }
+      const profileConfig = projectProfileConfig(project);
       try {
-        const reply = await modelAdapter.chat('assistant', prompt, 900, profileConfig);
-        if (project) {
-          try {
-            writeChatHistory(project, [...messages, { role: 'assistant', content: reply || '' }]);
-          } catch {
-            /* 聊天记录落盘失败不影响回复 */
-          }
+        const reply = await modelAdapter.chat('showrunner', prompt, 1400, profileConfig);
+        try {
+          writeChatHistory(project, [...messages, { role: 'assistant', content: reply || '' }]);
+        } catch {
+          /* 聊天记录落盘失败不影响回复 */
         }
         return sendJson(res, 200, { ok: true, reply: reply || '(模型没有返回内容，请重试)' });
       } catch (error) {
         return sendJson(res, 502, { ok: false, error: '模型调用失败：' + error.message });
+      }
+    }
+
+    if (req.method === 'POST' && p === '/api/chat/plan') {
+      const body = await readBody(req);
+      const projectRaw = String(body.project || '').trim();
+      const project = projectRaw ? cfg.safeProject(projectRaw) : '';
+      if (projectRaw && !project) {
+        return sendJson(res, 400, { ok: false, error: '项目名不合法' });
+      }
+      if (project && projectHasQueuedOrRunning(project)) {
+        return sendJson(res, 409, {
+          ok: false,
+          error: '这个系列还有任务在运行或排队，等生成结束后再整理方案',
+        });
+      }
+      const messages = Array.isArray(body.messages) ? body.messages : [];
+      const premise = cleanTextValue(body.premise || '', 4000);
+      const style = cleanTextValue(body.style || '', 120);
+      if (!messages.some((message) => message && message.role === 'user' && message.content) && !premise) {
+        return sendJson(res, 400, { ok: false, error: '先聊几句或填写故事梗概，再整理方案' });
+      }
+      try {
+        const plan = await generateChatPlan(project, premise, style, messages);
+        const hasArchive = Boolean(
+          project && fs.existsSync(path.join(SERIES_ROOT, project, '系列档案.json'))
+        );
+        const suggestedProject = project || suggestProjectName(plan.title, '');
+        const warnings = [];
+        if (!plan.characters.length) {
+          warnings.push('方案没有生成角色，建议再聊一轮补充人物，或在系列档案里手动添加。');
+        }
+        if (plan.seasonArc.length < plan.episodeCount) {
+          warnings.push(
+            '分集大纲只细化了 ' +
+              plan.seasonArc.length +
+              ' / ' +
+              plan.episodeCount +
+              ' 集，剩余集数生成时会由模型续写。'
+          );
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          plan,
+          project,
+          projectExists: hasArchive,
+          suggestedProject,
+          startEpisode: plan.startEpisode,
+          episodeCount: plan.episodeCount,
+          warnings,
+        });
+      } catch (error) {
+        const status = Number(error.status) || 502;
+        return sendJson(res, status, { ok: false, error: error.message || '整理方案失败' });
+      }
+    }
+
+    if (req.method === 'POST' && p === '/api/chat/apply') {
+      const body = await readBody(req);
+      const projectRaw = String(body.project || '').trim();
+      const explicitProject = projectRaw ? cfg.safeProject(projectRaw) : '';
+      if (projectRaw && !explicitProject) {
+        return sendJson(res, 400, { ok: false, error: '系列名不合法' });
+      }
+      if (!body.plan || typeof body.plan !== 'object' || Array.isArray(body.plan)) {
+        return sendJson(res, 400, { ok: false, error: '缺少制作方案' });
+      }
+      const project = explicitProject || suggestProjectName(body.plan.title || '', '');
+      if (projectHasQueuedOrRunning(project)) {
+        return sendJson(res, 409, {
+          ok: false,
+          error: '这个系列还有任务在运行或排队，等生成结束后再应用方案',
+        });
+      }
+      const startEpisode = Math.max(
+        1,
+        Number(body.plan.startEpisode) ||
+          Number(body.startEpisode) ||
+          seriesNextNumber(project)
+      );
+      const plan = normalizeChatPlan(body.plan, {
+        startEpisode,
+        episodeCount: Number(body.plan.episodeCount) || 12,
+        premise: cleanTextValue(body.premise || body.plan.premise || '', 4000),
+        style: cleanTextValue(body.style || body.plan.style || '', 120),
+        epSeconds: body.plan.epSeconds,
+        shotSeconds: body.plan.shotSeconds,
+      });
+      if (!plan.premise.trim()) {
+        return sendJson(res, 400, { ok: false, error: '制作方案缺少故事梗概，不能应用' });
+      }
+      const hadArchive = fs.existsSync(path.join(SERIES_ROOT, project, '系列档案.json'));
+      try {
+        const result = applyPlanToProject(project, plan);
+        const messages = Array.isArray(body.messages) ? body.messages : [];
+        if (messages.length) {
+          writeChatHistory(project, messages);
+        } else if (!hadArchive) {
+          const draft = readChatHistory('');
+          if (draft.length) writeChatHistory(project, draft);
+        }
+        if (!hadArchive) clearDraftChat();
+        return sendJson(res, 200, {
+          ok: true,
+          project,
+          created: Boolean(result.created),
+          plan,
+          series: seriesInfo(project),
+          summary: seriesSummary(project),
+          archive: result.markdown,
+          nextEpisode: seriesNextNumber(project),
+        });
+      } catch (error) {
+        const status = Number(error.status) || 500;
+        return sendJson(res, status, { ok: false, error: error.message || '应用方案失败' });
       }
     }
 
@@ -1929,8 +2993,14 @@ const server = http.createServer(async (req, res) => {
       const body = await readBody(req);
       const checked = validateEpisodeBody(body);
       if (checked.error) return sendJson(res, 400, { ok: false, error: checked.error });
+      const stage = STAGES.has(String(body.stage || '')) ? String(body.stage) : 'all';
       const info = seriesInfo(checked.project);
       if (!checked.premise && !info.premise) return sendJson(res, 400, { ok: false, error: '请先填写故事梗概' });
+      if (['assets', 'image', 'video'].includes(stage) && !checked.startEp) {
+        return sendJson(res, 400, { ok: false, error: '这个阶段必须指定要处理的集数' });
+      }
+      const prerequisite = episodeStagePrerequisite(checked.project, checked.startEp, stage);
+      if (prerequisite) return sendJson(res, 409, { ok: false, error: prerequisite });
       if (projectHasQueuedOrRunning(checked.project)) {
         const running = projectJobs(checked.project).find((job) => job.status === 'running');
         return sendJson(res, 409, {
@@ -1942,24 +3012,28 @@ const server = http.createServer(async (req, res) => {
           queue: queuedJobs().map(jobSummary),
         });
       }
-      const count = Math.max(1, Math.min(cfg.LIMITS.maxBatchEpisodes, Number(body.count) || 1));
+      const requestedCount = Math.max(1, Math.min(cfg.LIMITS.maxBatchEpisodes, Number(body.count) || 1));
+      const count = checked.startEp || ['assets', 'image', 'video'].includes(stage) ? 1 : requestedCount;
       const retry = Math.max(0, Math.min(3, Number(body.retry) || 0));
       const result = enqueueEpisodes(
         {
           ...checked,
           premise: checked.premise || info.premise,
-          mode: String(body.mode || (checked.startEp ? 'rerun' : 'next')),
+          mode: String(body.mode || (checked.startEp || ['assets', 'image', 'video'].includes(stage) ? 'rerun' : 'next')),
+          stage,
         },
         {
           count,
           retry,
           continueOnError: Boolean(body.continueOnError),
+          stage,
         }
       );
       return sendJson(res, 200, {
         ok: true,
         project: checked.project,
         startEp: checked.startEp || '',
+        stage,
         count,
         batchId: result.batchId,
         jobs: result.jobs,
@@ -1986,6 +3060,7 @@ const server = http.createServer(async (req, res) => {
       const target = path.join(dir, file);
       cfg.backupFile(target, 'edit');
       cfg.writeTextAtomic(target, text);
+      invalidateEpisodeAfterEdit(project, ep, file);
       return sendJson(res, 200, { ok: true, project, ep, file });
     }
 
@@ -1993,7 +3068,7 @@ const server = http.createServer(async (req, res) => {
       const project = cfg.safeProject(url.searchParams.get('project'));
       const ep = String(url.searchParams.get('ep') || '');
       const file = String(url.searchParams.get('file') || '');
-      const allowed = ['剧本.md', '图片提示词.md', '视频提示词.md', '校验报告.md', '系列档案.md'];
+      const allowed = ['剧本.md', '角色资产.md', '图片提示词.md', '视频提示词.md', '校验报告.md', '系列档案.md'];
       if (!project || !allowed.includes(file) || (ep && !/^EP\d+$/.test(ep))) {
         return sendJson(res, 400, { ok: false, error: '参数不合法' });
       }

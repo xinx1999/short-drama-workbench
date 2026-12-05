@@ -224,7 +224,7 @@ function isDialogueSpeaker(raw) {
   const speaker = String(raw || '').trim();
   if (!speaker || speaker.length > 40) return false;
   if (META_SPEAKERS.has(speaker.toUpperCase())) return false;
-  if (/^[A-Z][A-Z0-9 .'’_-]*$/.test(speaker)) return true;
+  if (/^[A-Z][A-Za-z0-9 .'’_-]*$/.test(speaker)) return true;
   if (/^[A-Z][A-Za-z.'’_-]*(?:\s+[A-Z][A-Za-z.'’_-]*){0,3}$/.test(speaker)) return true;
   if (/^[\u3400-\u9fff]{1,12}$/.test(speaker)) return true;
   return false;

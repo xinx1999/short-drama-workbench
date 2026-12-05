@@ -6,7 +6,9 @@ const path = require('path');
 const { systemFor } = require('./role-system');
 const { writeJsonAtomic, readTextSafe, ensureDir } = require('./config');
 
-const CONFIG_PATH = path.join(__dirname, 'models-config.json');
+const CONFIG_PATH = process.env.SHORTDRAMA_MODEL_CONFIG
+  ? path.resolve(process.env.SHORTDRAMA_MODEL_CONFIG)
+  : path.join(__dirname, 'models-config.json');
 const DEFAULT_OPTIONS = { num_ctx: 8192, temperature: 0.7, top_p: 0.9, top_k: 40, repeat_penalty: 1.1 };
 const thinkingBudgets = new Map();
 

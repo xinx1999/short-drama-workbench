@@ -353,7 +353,7 @@ function Normalize-SceneSpeakers {
     $out = @()
     foreach ($line in @($SceneText -split "`r?`n")) {
         $line = $line -replace '\*\*|__', ''
-        if ($line -match '^([A-Z][A-Z0-9 _-]{1,30})\s*(\([^)]*\))?\s*:\s*(.+)$') {
+        if ($line -match '^([A-Z][A-Za-z0-9 _-]{1,30})\s*(\([^)]*\))?\s*:\s*(.+)$') {
             $raw = $Matches[1].Trim()
             $hint = [string]$Matches[2]
             $value = [string]$Matches[3]
@@ -374,7 +374,7 @@ function Get-DialogueWordCount {
     param([string]$Text)
     $total = 0
     foreach ($line in @($Text -split "`r?`n")) {
-        if ($line -match '^[A-Z][A-Z0-9 _-]{1,30}\s*(?:\([^)]*\))?\s*:\s*(.+)$') {
+        if ($line -match '^[A-Z][A-Za-z0-9 _-]{1,30}\s*(?:\([^)]*\))?\s*:\s*(.+)$') {
             $value = [string]$Matches[1]
             $ascii = [regex]::Matches($value, "[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*").Count
             $cjk = [regex]::Matches($value, '[\u4e00-\u9fff]').Count
@@ -701,7 +701,7 @@ function Get-CastNamesFromText {
         'NURSE', 'OFFICER', 'POLICE', 'SECURITY', 'CUSTOMER', 'STRANGER', 'MAN', 'WOMAN', 'BOY', 'GIRL'
     )
     $names = @()
-    foreach ($match in [regex]::Matches([string]$Text, '(?m)\b([A-Z][A-Z0-9]+(?:\s+[A-Z][A-Z0-9]+){1,3})\b')) {
+    foreach ($match in [regex]::Matches([string]$Text, '(?m)\b([A-Z][A-Za-z0-9 _-]+(?:\s+[A-Z][A-Za-z0-9 _-]+){1,3})\b')) {
         $candidate = $match.Groups[1].Value.Trim()
         $words = @($candidate -split '\s+' | Where-Object { $_ })
         if ($words.Count -lt 2 -or $words.Count -gt 4) { continue }
@@ -767,15 +767,15 @@ function Normalize-Scene {
         if ($value -match '\b(?:LOCATION|TIME|INT/EXT|PLACEHOLDER|CONCRETE_NAME|UPPERCASE|SHORTNAME)\b') {
             continue
         }
-        if ($value -match '^\[?\s*["“](.+?)["”]\s*,?\s*([A-Z][A-Z0-9 _-]{1,30})\s+(?:says|said|warns|warned|whispers|whispered|shouts|shouted|asks|asked|replies|replied|mutters|muttered|yells|yelled|adds|added)\b') {
+        if ($value -match '^\[?\s*["“](.+?)["”]\s*,?\s*([A-Z][A-Za-z0-9 _-]{1,30})\s+(?:says|said|warns|warned|whispers|whispered|shouts|shouted|asks|asked|replies|replied|mutters|muttered|yells|yelled|adds|added)\b') {
             $cleanLines += ($Matches[2].Trim() + ': ' + $Matches[1].Trim())
             continue
         }
-        if ($value -match '^\[?\s*([A-Z][A-Z0-9 _-]{1,30})\s+(?:says|said|warns|warned|whispers|whispered|shouts|shouted|asks|asked|replies|replied|mutters|muttered|yells|yelled|adds|added)\b[^\]]*["“](.+?)["”]') {
+        if ($value -match '^\[?\s*([A-Z][A-Za-z0-9 _-]{1,30})\s+(?:says|said|warns|warned|whispers|whispered|shouts|shouted|asks|asked|replies|replied|mutters|muttered|yells|yelled|adds|added)\b[^\]]*["“](.+?)["”]') {
             $cleanLines += ($Matches[1].Trim() + ': ' + $Matches[2].Trim())
             continue
         }
-        if ($value -match '^\[\s*([A-Z][A-Z0-9 _-]{1,30})\s*(\([^)]*\))?\s*:\s*(.+?)\s*\]$') {
+        if ($value -match '^\[\s*([A-Z][A-Za-z0-9 _-]{1,30})\s*(\([^)]*\))?\s*:\s*(.+?)\s*\]$') {
             $speaker = $Matches[1].Trim()
             $hint = [string]$Matches[2]
             $dialogue = [string]$Matches[3]
@@ -791,7 +791,7 @@ function Normalize-Scene {
         if ($value -match '^\[.*\]$') {
             $cleanLines += $value
         }
-        elseif ($value -match '^[A-Z][A-Z0-9 _-]{1,30}\s*(?:\([^)]*\))?\s*:') {
+        elseif ($value -match '^[A-Z][A-Za-z0-9 _-]{1,30}\s*(?:\([^)]*\))?\s*:') {
             $cleanLines += $value
         }
         else {
@@ -818,7 +818,7 @@ function Get-SceneBodyLineCount {
 function Get-SceneSpeakers {
     param([string]$SceneText)
     $speakers = @()
-    foreach ($match in [regex]::Matches($SceneText, '(?m)^([A-Z][A-Z0-9 _-]{1,30})\s*(?:\([^)]*\))?\s*:')) {
+    foreach ($match in [regex]::Matches($SceneText, '(?m)^([A-Z][A-Za-z0-9 _-]{1,30})\s*(?:\([^)]*\))?\s*:')) {
         $speakers += $match.Groups[1].Value.Trim()
     }
     return @($speakers | Select-Object -Unique)
@@ -828,7 +828,7 @@ function Get-SceneDialogue {
     param([string]$SceneText)
     $lines = @()
     foreach ($line in @($SceneText -split "`r?`n")) {
-        if ($line -match '^([A-Z][A-Z0-9 _-]{1,30})\s*(?:\([^)]*\))?\s*:\s*(.+)$') {
+        if ($line -match '^([A-Z][A-Za-z0-9 _-]{1,30})\s*(?:\([^)]*\))?\s*:\s*(.+)$') {
             $lines += ($Matches[1] + ': ' + $Matches[2])
         }
     }
@@ -1455,9 +1455,9 @@ non_diegetic_music: <1-3 English sentences describing audience-only score by ins
     $music = $parsed.Music
     $description = $description -replace '\[Shot\s+\d+\]', '[Shot 1]'
     $description = [regex]::Replace($description, '<(?!d>|/d>)[^>]*>', '')
-    $description = [regex]::Replace($description, '<d>\s*\[([A-Za-z]+)\]\s*([A-Z][A-Z0-9 _-]{1,30})\s*:\s*', '<d>[$1] ')
-    $description = [regex]::Replace($description, '<d>\s*([A-Z][A-Z0-9 _-]{1,30})\s*:\s*', '<d>[English] ')
-    $description = [regex]::Replace($description, '<d>\s*\[([A-Z][A-Z0-9 _-]+)\]\s*', '<d>[English] ')
+    $description = [regex]::Replace($description, '<d>\s*\[([A-Za-z]+)\]\s*([A-Z][A-Za-z0-9 _-]{1,30})\s*:\s*', '<d>[$1] ')
+    $description = [regex]::Replace($description, '<d>\s*([A-Z][A-Za-z0-9 _-]{1,30})\s*:\s*', '<d>[English] ')
+    $description = [regex]::Replace($description, '<d>\s*\[([A-Z][A-Za-z0-9 _-]+)\]\s*', '<d>[English] ')
     $description = [regex]::Replace($description, '<d>\s*(?!\[[A-Za-z]+\])', '<d>[English] ')
     $description = [regex]::Replace(
         $description,

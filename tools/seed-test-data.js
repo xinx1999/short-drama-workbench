@@ -197,7 +197,7 @@ const SERIES = [
       '如果我不接，他就会去找别人。',
     ],
     sounds: ['暴雨敲打铁皮雨棚的声音，远处车辆驶过积水。', '楼道里的电流嗡鸣，塑料袋被风摩擦。', '停尸间冷柜的低频运转声，滴水声。', '电梯提示音在空楼层里回响。'],
-    music: ['低音提琴持续音，缓慢的电子脉冲。', '几乎无声，只在转折处加入一记闷鼓。', '冷色调合成器铺底，节奏克制。', 'N/A'],
+    music: ['sustained double bass with slow electronic pulse.', 'almost silent, a single muted drum hit at the turn.', 'cold synth pad with restrained rhythm.', 'N/A'],
     translationEpisodes: 3,
     zhLinesA: [
       '这一单的收件人，三天前就已经死了。',
@@ -328,7 +328,7 @@ const SERIES = [
     ],
     finalLines: [
       'Before three a.m., I want to know who wrote it.',
-      'Turn off the light in Bed Seven. I want to see who he really is.',
+      'Turn off the light. I want to see who he really is.',
       'If this record is going to come true, I will change it.',
     ],
     finalLinesZh: [
@@ -337,7 +337,7 @@ const SERIES = [
       '如果这份记录会成真，那我就改掉它。',
     ],
     sounds: ['急诊大厅的监护仪提示音，轮床滚过地面的声音。', '病历室空调的低鸣，铁柜门被拉开的摩擦声。', '走廊里遥远的广播声，脚步声。', '七号病房里单调的滴答声。'],
-    music: ['冷静的钢琴单音，间隔很长。', '低频弦乐，逐渐收紧。', 'N/A', '轻微的心跳脉冲，结尾突然停止。'],
+    music: ['sparse piano single notes with long gaps.', 'low string swell that gradually tightens.', 'N/A', 'subtle heartbeat pulse that stops abruptly at the end.'],
     translationEpisodes: 0,
     zhLinesA: [
       '这份记录的时间，是明天凌晨三点。',
@@ -467,7 +467,7 @@ const SERIES = [
       '这单我不接了。',
     ],
     sounds: ['雨刷摩擦玻璃，发动机低鸣。', '电台电流声，远处雷声。', '隧道里的回声，计价器跳字声。'],
-    music: ['N/A', '极低频持续音。', '单音钢琴，突然中断。'],
+    music: ['N/A', 'very low sustained drone.', 'single-note piano that cuts off abruptly.'],
     translationEpisodes: 0,
     zhLinesA: ['后座有人吗？', '你从哪里上车的？', '这个地址，是我家。'],
     zhLinesB: ['师傅，继续开。', '别回头。', '你到了就知道了。'],
@@ -538,6 +538,7 @@ const SERIES = [
     assets: [
       { id: 'IMG-CHAR-CHENG', kind: 'CHAR', cn: '程野', facts: '30岁男性，高瘦，短黑发，灰色家居衬衫', en: 'CHENG' },
       { id: 'IMG-CHAR-LI', kind: 'CHAR', cn: '李阿姨', facts: '55岁女性，矮胖，短卷发，深蓝物业制服', en: 'LI' },
+      { id: 'IMG-CHAR-VOICE', kind: 'CHAR', cn: '楼上的声音', facts: '不可见角色，只有模糊的声音从天花板或门后传来', en: 'VOICE' },
       { id: 'IMG-LOC-TOP-FLOOR', kind: 'LOC', cn: '顶层走廊', facts: '狭窄走廊，白色墙面，尽头有一扇没有门牌的铁门', en: 'TOP FLOOR' },
       { id: 'IMG-LOC-APARTMENT', kind: 'LOC', cn: '顶层公寓', facts: '简单现代公寓，落地窗，天花板有一块新补的水渍', en: 'APARTMENT' },
     ],
@@ -600,7 +601,7 @@ const SERIES = [
       '这次，我不会再等天亮。',
     ],
     sounds: ['老楼管道的低鸣，远处电梯运行声。', '天花板上的拖拽声，灰尘落下。', '电梯提示音在空走廊里回响。', '物业办公室的挂钟滴答声。'],
-    music: ['低频环境铺底，稀疏的钢琴音。', 'N/A', '缓慢的弦乐，逐渐升高。', '几乎无声，只保留心跳般的脉冲。'],
+    music: ['low ambient drone with sparse piano notes.', 'N/A', 'slow strings that gradually rise.', 'near-silent, only a heartbeat-like pulse.'],
     translationEpisodes: 0,
     zhLinesA: [
       '楼上有人，我听得见。',
@@ -710,6 +711,13 @@ function englishBeat(series, context) {
   return fill(templates[(context.scene + Number(context.episode.slice(2))) % templates.length], context);
 }
 
+function sceneDialogue(series, number, context) {
+  if (context.scene === series.scenes) {
+    return fill(series.finalLines[number % series.finalLines.length], context);
+  }
+  return englishLineA(series, context);
+}
+
 function buildScript(series, number) {
   const id = epId(number);
   const title = episodeTitle(series, number);
@@ -718,13 +726,9 @@ function buildScript(series, number) {
     const context = episodeContext(series, number, scene);
     lines.push('## ' + id + '-' + sceneId(scene) + ' INT · ' + context.location + ' · ' + (scene % 2 === 0 ? 'NIGHT' : 'NIGHT'));
     lines.push('[' + englishAction(series, context) + ']');
-    lines.push(series.hero + ': ' + englishLineA(series, context));
+    lines.push(series.hero + ': ' + sceneDialogue(series, number, context));
     lines.push('[' + englishReaction(series, context) + ']');
-    lines.push(series.support + ': ' + englishLineB(series, context));
     lines.push('[' + englishBeat(series, context) + ']');
-    if (scene === series.scenes) {
-      lines.push(series.hero + ': ' + fill(series.finalLines[number % series.finalLines.length], context));
-    }
     lines.push('');
   }
   return lines.join('\n');
@@ -736,18 +740,13 @@ function buildZhScript(series, number) {
   const lines = ['# ' + id + ' · ' + title, ''];
   for (let scene = 1; scene <= series.scenes; scene += 1) {
     const context = episodeContext(series, number, scene);
-    const lineA = fill(series.zhLinesA[(scene + number) % series.zhLinesA.length], context);
-    const lineB = fill(series.zhLinesB[(scene + number) % series.zhLinesB.length], context);
     lines.push('## ' + id + '-' + sceneId(scene) + ' INT · ' + context.location + ' · NIGHT');
     lines.push('[' + context.locationCn + '里，' + series.heroCn + '盯着' + context.clue + '，呼吸放得很轻。]');
-    lines.push(series.hero + ': ' + lineA);
-    lines.push('[' + series.supportCn + '没有立刻回答，目光越过' + series.heroCn + '，落在走廊尽头。]');
-    lines.push(series.support + ': ' + lineB);
+    const line = scene === series.scenes
+      ? fill((series.finalLinesZh || series.finalLines)[number % (series.finalLinesZh || series.finalLines).length], context)
+      : fill(series.zhLinesA[(scene + number) % series.zhLinesA.length], context);
+    lines.push(series.hero + ': ' + line);
     lines.push('[' + context.complication + '，空气像被冻住了一瞬。]');
-    if (scene === series.scenes) {
-      const zhFinal = series.finalLinesZh || series.finalLines;
-      lines.push(series.hero + ': ' + zhFinal[number % zhFinal.length]);
-    }
     lines.push('');
   }
   return lines.join('\n');
@@ -806,19 +805,47 @@ function buildImagePrompt(series, number) {
   return lines.join('\n');
 }
 
+function buildAssetsPrompt(series, number) {
+  const id = epId(number);
+  const labels = { CHAR: '角色', LOC: '地点', PROP: '道具' };
+  const lines = [
+    '# ' + id + ' 角色 / 资产',
+    '',
+    '> 本文件是角色、地点和道具的锁定参考。图片提示词会直接复用这里的设定。',
+    '',
+  ];
+  for (const kind of ['CHAR', 'LOC', 'PROP']) {
+    const group = allAssets(series).filter((asset) => asset.kind === kind);
+    if (!group.length) continue;
+    lines.push('## ' + labels[kind]);
+    lines.push('');
+    for (const asset of group) {
+      lines.push('### ' + asset.id + ' · ' + asset.en);
+      lines.push('- 类型：' + labels[kind]);
+      lines.push('- 中文名：' + asset.cn);
+      lines.push('- 锁定设定：' + asset.facts);
+      lines.push('');
+      lines.push(assetPrompt(series, asset));
+      lines.push('');
+    }
+  }
+  return lines.join('\n');
+}
+
 function buildVideoPrompt(series, number) {
   const id = epId(number);
   const title = episodeTitle(series, number);
   const lines = ['# 视频提示词 · ' + id + ' · ' + title, ''];
   for (let scene = 1; scene <= series.scenes; scene += 1) {
     const context = episodeContext(series, number, scene);
-    const dialogue = englishLineA(series, context);
+    const dialogue = sceneDialogue(series, number, context);
     const sound = series.sounds[(scene + number) % series.sounds.length];
     const music = series.music[(scene + number) % series.music.length];
     lines.push('## MOTION-' + id + '-' + pad(scene, 2));
     lines.push('- 模式：I2VA');
     lines.push('- 首帧：SHOT-' + id + '-' + pad(scene, 2));
     lines.push('- 时长：' + series.shotSeconds + 's');
+    lines.push('- 输入参考图：SHOT-' + id + '-' + pad(scene, 2));
     lines.push('');
     lines.push(
       'For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.'
@@ -869,11 +896,12 @@ function buildZhVideoPrompt(series, number) {
   const lines = ['# 视频提示词 · ' + id + ' · ' + title, ''];
   for (let scene = 1; scene <= series.scenes; scene += 1) {
     const context = episodeContext(series, number, scene);
-    const dialogue = englishLineA(series, context);
+    const dialogue = sceneDialogue(series, number, context);
     lines.push('## MOTION-' + id + '-' + pad(scene, 2));
     lines.push('- 模式：I2VA');
     lines.push('- 首帧：SHOT-' + id + '-' + pad(scene, 2));
     lines.push('- 时长：' + series.shotSeconds + 's');
+    lines.push('- 输入参考图：SHOT-' + id + '-' + pad(scene, 2));
     lines.push('');
     lines.push('在目标视频 0.00 秒处，完整引用 <Picture 1>（来自 [Shot 1]）。');
     lines.push('');
@@ -932,6 +960,7 @@ function buildManifest(series, number, generatedAt) {
 function buildEpisodeTexts(series, number, generatedAt) {
   return {
     script: buildScript(series, number),
+    assets: buildAssetsPrompt(series, number),
     image: buildImagePrompt(series, number),
     video: buildVideoPrompt(series, number),
     validation: buildValidation(series, number),
@@ -939,6 +968,21 @@ function buildEpisodeTexts(series, number, generatedAt) {
     zhScript: buildZhScript(series, number),
     zhImage: buildZhImagePrompt(series, number),
     zhVideo: buildZhVideoPrompt(series, number),
+  };
+}
+
+function buildStageMeta(series, number, generatedAt, stages) {
+  return {
+    version: 1,
+    title: episodeTitle(series, number),
+    stateBefore: 'Series start.',
+    stages: {
+      script: { status: stages.script ? 'done' : 'pending', at: stages.script ? generatedAt : '' },
+      assets: { status: stages.assets ? 'done' : 'pending', at: stages.assets ? generatedAt : '' },
+      image: { status: stages.image ? 'done' : 'pending', at: stages.image ? generatedAt : '' },
+      video: { status: stages.video ? 'done' : 'pending', at: stages.video ? generatedAt : '' },
+    },
+    updatedAt: generatedAt,
   };
 }
 
@@ -1066,10 +1110,20 @@ function writeSeries(series) {
     const generatedAt = episodeGeneratedAt(series, number);
     const texts = buildEpisodeTexts(series, number, generatedAt);
     writeFile(path.join(epDir, '剧本.md'), texts.script);
+    writeFile(path.join(epDir, '角色资产.md'), texts.assets);
     writeFile(path.join(epDir, '图片提示词.md'), texts.image);
     writeFile(path.join(epDir, '视频提示词.md'), texts.video);
     writeFile(path.join(epDir, '校验报告.md'), texts.validation);
     writeJson(path.join(epDir, 'manifest.json'), texts.manifest);
+    writeJson(
+      path.join(epDir, '.stage.json'),
+      buildStageMeta(series, number, generatedAt, {
+        script: true,
+        assets: true,
+        image: true,
+        video: true,
+      })
+    );
     writeFile(path.join(epDir, '.done'), generatedAt + '\n');
     if (number <= series.translationEpisodes) {
       writeFile(path.join(epDir, '剧本.zh.md'), texts.zhScript);
@@ -1093,6 +1147,15 @@ function writeSeries(series) {
       '',
     ].join('\n');
     writeFile(path.join(epDir, '剧本.md'), partial);
+    writeJson(
+      path.join(epDir, '.stage.json'),
+      buildStageMeta(series, number, isoAt(series.updatedAt, -60), {
+        script: true,
+        assets: false,
+        image: false,
+        video: false,
+      })
+    );
     const when = new Date(isoAt(series.updatedAt, -60));
     fs.utimesSync(epDir, when, when);
   }

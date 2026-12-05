@@ -22,6 +22,9 @@ param(
 
     [string]$ModelProfile = '',
 
+    [ValidateSet('all', 'script', 'assets', 'image', 'video')]
+    [string]$Stage = 'all',
+
     [switch]$FromWorkbench
 )
 
@@ -68,27 +71,67 @@ for ($index = 0; $index -lt $Count; $index++) {
 
     $episodeDir = Join-Path $SeriesDir $episodeId
     [void][System.IO.Directory]::CreateDirectory($episodeDir)
-    $title = 'Fake Episode ' + $number
-    Write-FakeText (Join-Path $episodeDir '剧本.md') ('# Fake script ' + $episodeId + "`n")
-    Write-FakeText (Join-Path $episodeDir '图片提示词.md') ('# Fake image ' + $episodeId + "`n")
-    Write-FakeText (Join-Path $episodeDir '视频提示词.md') ('# Fake video ' + $episodeId + "`n")
-    Write-FakeText (Join-Path $episodeDir '校验报告.md') ('# Fake validation ' + $episodeId + "`n`n0 fatal errors`n")
-    $scenes = [Math]::Max(2, [Math]::Min(6, [int][Math]::Round($EpSeconds / $ShotSeconds)))
-    $manifest = [ordered]@{
-        id = $episodeId
-        title = $title
-        epSeconds = $EpSeconds
-        duration = $scenes * $ShotSeconds
-        scenes = $scenes
-        shotSeconds = $ShotSeconds
-        style = $Style
-        generatedAt = (Get-Date).ToString('o')
-        modelProfile = $ModelProfile
-        models = [ordered]@{ story = 'fake'; image = 'fake'; video = 'fake' }
-        validation = 'passed'
+    if ($Stage -eq 'script') {
+        foreach ($name in @('角色资产.md', '图片提示词.md', '视频提示词.md', '校验报告.md', 'manifest.json', '.done')) {
+            Remove-Item -LiteralPath (Join-Path $episodeDir $name) -Force -ErrorAction SilentlyContinue
+        }
     }
-    Write-FakeText (Join-Path $episodeDir 'manifest.json') (($manifest | ConvertTo-Json -Depth 10) + "`n")
-    Write-FakeText (Join-Path $episodeDir '.done') ((Get-Date).ToString('o') + "`n")
+    elseif ($Stage -eq 'assets') {
+        foreach ($name in @('图片提示词.md', '视频提示词.md', '校验报告.md', 'manifest.json', '.done')) {
+            Remove-Item -LiteralPath (Join-Path $episodeDir $name) -Force -ErrorAction SilentlyContinue
+        }
+    }
+    elseif ($Stage -eq 'image') {
+        foreach ($name in @('视频提示词.md', '校验报告.md', 'manifest.json', '.done')) {
+            Remove-Item -LiteralPath (Join-Path $episodeDir $name) -Force -ErrorAction SilentlyContinue
+        }
+    }
+    $title = 'Fake Episode ' + $number
+    [Console]::WriteLine('[stage] ' + $Stage + ' ' + $episodeId)
+    if (@('all', 'script') -contains $Stage) {
+        Write-FakeText (Join-Path $episodeDir '剧本.md') ('# ' + $episodeId + ' ' + $title + "`n")
+    }
+    if (@('all', 'assets') -contains $Stage) {
+        Write-FakeText (Join-Path $episodeDir '角色资产.md') ('# Fake assets ' + $episodeId + "`n")
+    }
+    if (@('all', 'image') -contains $Stage) {
+        Write-FakeText (Join-Path $episodeDir '图片提示词.md') ('# Fake image ' + $episodeId + "`n")
+    }
+    if (@('all', 'video') -contains $Stage) {
+        Write-FakeText (Join-Path $episodeDir '视频提示词.md') ('# Fake video ' + $episodeId + "`n")
+        Write-FakeText (Join-Path $episodeDir '校验报告.md') ('# Fake validation ' + $episodeId + "`n`n0 fatal errors`n")
+    }
+    $scenes = [Math]::Max(2, [Math]::Min(6, [int][Math]::Round($EpSeconds / $ShotSeconds)))
+    $stageState = [ordered]@{
+        version = 1
+        title = $title
+        stateBefore = 'Fake state before.'
+        stages = [ordered]@{
+            script = [ordered]@{ status = $(if (@('all', 'script', 'assets', 'image', 'video') -contains $Stage) { 'done' } else { 'pending' }); at = (Get-Date).ToString('o') }
+            assets = [ordered]@{ status = $(if (@('all', 'assets', 'image', 'video') -contains $Stage) { 'done' } else { 'pending' }); at = (Get-Date).ToString('o') }
+            image = [ordered]@{ status = $(if (@('all', 'image', 'video') -contains $Stage) { 'done' } else { 'pending' }); at = (Get-Date).ToString('o') }
+            video = [ordered]@{ status = $(if (@('all', 'video') -contains $Stage) { 'done' } else { 'pending' }); at = (Get-Date).ToString('o') }
+        }
+        updatedAt = (Get-Date).ToString('o')
+    }
+    Write-FakeText (Join-Path $episodeDir '.stage.json') (($stageState | ConvertTo-Json -Depth 10) + "`n")
+    if (@('all', 'video') -contains $Stage) {
+        $manifest = [ordered]@{
+            id = $episodeId
+            title = $title
+            epSeconds = $EpSeconds
+            duration = $scenes * $ShotSeconds
+            scenes = $scenes
+            shotSeconds = $ShotSeconds
+            style = $Style
+            generatedAt = (Get-Date).ToString('o')
+            modelProfile = $ModelProfile
+            models = [ordered]@{ story = 'fake'; image = 'fake'; video = 'fake' }
+            validation = 'passed'
+        }
+        Write-FakeText (Join-Path $episodeDir 'manifest.json') (($manifest | ConvertTo-Json -Depth 10) + "`n")
+        Write-FakeText (Join-Path $episodeDir '.done') ((Get-Date).ToString('o') + "`n")
+    }
     [Console]::WriteLine('[done] ' + $episodeId + ' fake')
 }
 
